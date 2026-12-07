@@ -6,12 +6,25 @@
 //! or presentation, reusing `crate::dlssfg`'s captured depth and motion
 //! vectors. VODKA currently passes the full frame, including its HUD.
 //!
+//! HDR10 (`LARP_HDR=1`): the title renders its picture itself in PQ /
+//! BT.2020 (`R10G10B10A2_UNORM`, the 10-bit plane; the interface is the other
+//! plane, laid over later in PQ by `crate::planes`), so NR gets a pre-HUD PQ
+//! picture on both the standalone (`host.rs`) and the frame generation
+//! (`dlssfg.rs`) path. Without the bridge it reads those codes as SDR (wrong
+//! picture). With `LARP_DLSS_NR_HDR=1` (`hdr_bridge = on` in `dlss5.ini`; off
+//! by default) the picture is tone mapped to SDR for NR and only NR's change
+//! is brought back, in linear light, faded out above paper white
+//! ([`bridge`]).
+//!
 //! External seam (4 call sites):
 //! - `apps/larp/src/run.rs` -> [`prepare`]
 //! - `crates/larp-gpu/src/dlssfg.rs` -> [`active`], [`apply`], [`before_resize`]
 //! - `crates/larp-gpu/src/host.rs` -> [`poll`], [`active`]
 //! - `crates/larp-gpu/src/overlay/perf.rs` -> [`perf_line`]
 
+// The Rust copy of the bridge's shader math is only run by the tests.
+#[cfg_attr(not(test), allow(dead_code))]
+mod bridge;
 pub mod config;
 pub(crate) mod runtime;
 mod shaders;
@@ -585,7 +598,8 @@ fn set_subrect(map: &Map, prefix: &str, size: [u32; 2]) {
 /// Evaluates DLSS 5 Neural Rendering into `list` on `GRAPHICS`.
 ///
 /// Preconditions:
-/// - `bare_in` is in `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE` (display-encoded SDR, pre-HUD).
+/// - `bare_in` is in `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE` (display-encoded SDR, pre-HUD;
+///   PQ / BT.2020 `R10G10B10A2_UNORM` with HDR10, see the module doc).
 /// - `shown_with_hud`, if provided, is also in `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE`.
 /// - `guides`, if provided, has `depth` and `vectors` in `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE`.
 ///
@@ -716,10 +730,35 @@ pub(crate) fn apply(
         force_reset || session.last_eval_epoch != eval_epoch || guides.is_some_and(|g| g.reset);
     session.last_eval_epoch = eval_epoch;
 
+    let bridge_on = bridge::wanted(
+        cfg.hdr_bridge,
+        crate::hdr::hdr_active(),
+        src_format == DXGI_FORMAT_R10G10B10A2_UNORM,
+    ) && shaders.bridge_ready();
+    let hdr_bridge = bridge_on.then(|| {
+        let max_nits = crate::hdr::display_info().map_or(1000.0, |[_, max, _]| max);
+        bridge::Params { max_rgb: cfg.hdr_bridge_max_rgb, ..bridge::Params::new(crate::hdr::paper_white(), max_nits) }
+    });
+    if let Some(b) = &hdr_bridge {
+        // Logged again when the curve is switched live (1 = channel, 2 = maxrgb).
+        static SAID: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        let curve = 1 + b.max_rgb as u8;
+        if SAID.swap(curve, std::sync::atomic::Ordering::Relaxed) != curve {
+            tracing::info!(
+                paper_white = b.paper_white,
+                white_rel = b.white_rel,
+                knee = b.knee,
+                fade = format_args!("{}..{}", b.fade_lo, b.fade_hi),
+                curve = if b.max_rgb { "maxrgb" } else { "channel" },
+                "dlssnr: HDR bridge on (PQ picture tone mapped for NR, its change brought back in linear light)"
+            );
+        }
+    }
+
     let timer_slot = session.timer.as_mut().map(|t| t.begin(list));
     let delta_uav = session.timer.as_ref().map(|t| t.delta_uav().clone());
 
-    // PASS 0: prepare display-encoded SDR input into `surfaces.nr_a` (+ optional control mask).
+    // PASS 0 (PASS 2 with the HDR bridge): prepare display-encoded SDR input into `surfaces.nr_a` (+ optional control mask).
     let write_mask = cfg.control_mask_rgb.is_some();
     // SAFETY: open command list; resources start in `NON_PIXEL_SHADER_RESOURCE`.
     unsafe {
@@ -755,6 +794,7 @@ pub(crate) fn apply(
         write_mask.then_some(&surfaces.mask),
         cfg.control_mask_rgb,
         delta_uav.as_ref(),
+        hdr_bridge.as_ref(),
     );
     // SAFETY: transition prepared input back to SRV for NGX evaluate.
     unsafe {
@@ -975,6 +1015,7 @@ pub(crate) fn apply(
         cfg.mix_amount,
         cfg.compare_split,
         cfg.hud_delta_gain,
+        hdr_bridge.as_ref(),
     );
 
     // SAFETY: transition resolved output(s) back to SRV for caller (`dlssfg` or `host` present).

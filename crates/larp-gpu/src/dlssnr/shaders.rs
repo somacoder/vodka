@@ -9,12 +9,18 @@
 //!   untouched HUD delta `(shown - bare)` in single-plane mode (matching
 //!   `mvfg.hlsl` `PASS 7`), and renders an optional live split-screen A/B
 //!   divider (`compare_split > 0`).
+//! - `PASS 2` / `PASS 3`: the same two steps for an HDR10 picture (PQ /
+//!   BT.2020) through the HDR bridge (`LARP_DLSS_NR_HDR=1`, see `bridge.rs`,
+//!   whose Rust copy of these functions the tests run). Passes 0 and 1 are
+//!   unchanged: with the bridge off nothing differs.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+
+use super::bridge;
 
 const TABLE: u32 = 8; // t0..t3 (4 SRVs), u0..u3 (4 UAVs)
 const SRVS: u32 = 4;
@@ -23,11 +29,16 @@ const CONSTANTS: u32 = 16;
 
 const PASS_PREP: usize = 0;
 const PASS_RESOLVE: usize = 1;
-const PASSES: usize = 2;
+const PASS_PREP_HDR: usize = 2;
+const PASS_RESOLVE_HDR: usize = 3;
 
 const FLAG_WRITE_MASK: u32 = 1;
 const FLAG_HAS_HUD_OVERLAY: u32 = 2;
 const FLAG_MEASURE_DELTA: u32 = 4;
+/// HDR bridge: the NR surface is `R8G8B8A8_UNORM` (else fp16), for rounding as it stores.
+const FLAG_NR_RGBA8: u32 = 8;
+/// HDR bridge: max-RGB shoulder (`bridge::Params::max_rgb`).
+const FLAG_MAX_RGB: u32 = 16;
 
 const SOURCE: &str = r#"
 Texture2D<float4> srcBare : register(t0);
@@ -51,11 +62,11 @@ cbuffer Params : register(b0) {
     float mask_r;
     float mask_g;
     float mask_b;
-    float pad0;
-    float pad1;
-    float pad2;
-    float pad3;
-    float pad4;
+    float paper_white;   // HDR bridge only (`bridge::Params`)
+    float white_rel;
+    float knee;
+    float fade_lo;
+    float fade_hi;
     float pad5;
 };
 
@@ -65,6 +76,91 @@ float3 sanitize_sdr(float3 c) {
 
 float luma709(float3 c) {
     return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+// HDR bridge (PASS 2 and 3). Rust copy in `bridge.rs`: keep in step
+// (test `hlsl_has_the_same_constants`).
+static const float PQ_M1 = 0.1593017578125;
+static const float PQ_M2 = 78.84375;
+static const float PQ_C1 = 0.8359375;
+static const float PQ_C2 = 18.8515625;
+static const float PQ_C3 = 18.6875;
+static const float SDR_GAMMA = 2.2;
+
+float3 pq_to_nits(float3 e) {
+    float3 p = pow(saturate(e), 1.0 / PQ_M2);
+    // max(): bases FXC can see are not negative (same values in range).
+    return pow(max(max(p - PQ_C1, 0.0) / max(PQ_C2 - PQ_C3 * p, 1e-6), 0.0), 1.0 / PQ_M1) * 10000.0;
+}
+
+float3 nits_to_pq(float3 n) {
+    float3 y = pow(saturate(n / 10000.0), PQ_M1);
+    return pow(max((PQ_C1 + PQ_C2 * y) / (1.0 + PQ_C3 * y), 0.0), PQ_M2);
+}
+
+float3 bt2020_to_709(float3 c) {
+    return float3(
+        dot(c, float3(1.6604910, -0.5876411, -0.0728499)),
+        dot(c, float3(-0.1245505, 1.1328999, -0.0083494)),
+        dot(c, float3(-0.0181507, -0.1005789, 1.1187296)));
+}
+
+float3 bt709_to_2020(float3 c) {
+    return float3(
+        dot(c, float3(0.6274039, 0.3292830, 0.0433131)),
+        dot(c, float3(0.0690973, 0.9195404, 0.0113623)),
+        dot(c, float3(0.0163914, 0.0880133, 0.8955953)));
+}
+
+// Identity to the knee, then a Reinhard-extended shoulder reaching 1 at white_rel (C1 at the knee).
+float tone1(float x) {
+    if (x <= knee) return x;
+    float uw = (white_rel - knee) / (1.0 - knee);
+    float u = min((x - knee) / (1.0 - knee), uw);
+    return knee + (1.0 - knee) * u * (1.0 + u / (uw * uw)) / (1.0 + u);
+}
+
+// Exact inverse of tone1 on [0, 1].
+float tone_inv1(float y) {
+    if (y <= knee) return y;
+    float uw = (white_rel - knee) / (1.0 - knee);
+    float v = min((y - knee) / (1.0 - knee), 1.0);
+    float a = 1.0 - v;
+    float u = 2.0 * v / (a + sqrt(a * a + 4.0 * v / (uw * uw)));
+    return knee + (1.0 - knee) * u;
+}
+
+// Unclamped linear BT.709 relative to paper white. `precise` here and in
+// sdr_from_rel: prep and resolve compile them apart and must get the same value.
+float3 rel709_from_pq(float3 pq) {
+    precise float3 r = bt2020_to_709(pq_to_nits(pq)) / paper_white;
+    return r;
+}
+
+float3 sdr_from_rel(float3 rel) {
+    precise float3 r = max(rel, 0.0);
+    precise float m = max(r.r, max(r.g, r.b));
+    // flag 16: the largest channel's curve for all three (channel ratios kept).
+    precise float3 t = (flags & 16u) != 0u
+        ? r * (m > knee ? tone1(m) / max(m, 1e-6) : 1.0)
+        : float3(tone1(r.r), tone1(r.g), tone1(r.b));
+    precise float3 s = pow(max(t, 0.0), 1.0 / SDR_GAMMA);
+    return s;
+}
+
+float3 rel_from_sdr(float3 s) {
+    float3 t = pow(saturate(s), SDR_GAMMA);
+    if ((flags & 16u) != 0u) {
+        float m = max(t.r, max(t.g, t.b));
+        return t * (m > knee ? tone_inv1(m) / max(m, 1e-6) : 1.0);
+    }
+    return float3(tone_inv1(t.r), tone_inv1(t.g), tone_inv1(t.b));
+}
+
+// What the NR surface stores (fp16, or rgba8 with `color_format = rgba8`).
+float3 as_nr_surface(float3 c) {
+    if ((flags & 8u) != 0u) return round(c * 255.0) / 255.0;
+    return float3(f16tof32(f32tof16(c.r)), f16tof32(f32tof16(c.g)), f16tof32(f32tof16(c.b)));
 }
 
 #if PASS == 0
@@ -134,6 +230,70 @@ void main(uint3 id : SV_DispatchThreadID) {
         dst1[p] = with_hud;
     }
 }
+#elif PASS == 2
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x == 0u && id.y == 0u && (flags & 4u) != 0u) {
+        deltaBuf.Store2(0u, uint2(0u, 0u));
+    }
+    if (id.x >= width || id.y >= height) return;
+    int2 p = int2(id.xy);
+    float3 pq = sanitize_sdr(srcBare.Load(int3(p, 0)).rgb);
+    dst0[p] = float4(sdr_from_rel(rel709_from_pq(pq)), 1.0);
+    if ((flags & 1u) != 0u) {
+        dst1[p] = float4(mask_r, mask_g, mask_b, 1.0);
+    }
+}
+#elif PASS == 3
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= width || id.y >= height) return;
+    int2 p = int2(id.xy);
+    float4 orig = srcBare.Load(int3(p, 0));
+    float3 orig_pq = sanitize_sdr(orig.rgb);
+    float3 rel = rel709_from_pq(orig_pq);
+    // What NR was given, recomputed (not read back: two passes overwrite it).
+    float3 in_q = as_nr_surface(sdr_from_rel(rel));
+    float3 nr_rgb = sanitize_sdr(srcNr.Load(int3(p, 0)).rgb);
+
+    if ((flags & 4u) != 0u && ((id.x | id.y) & 15u) == 0u) {
+        float3 ad = abs(nr_rgb - in_q);
+        uint q = uint(round(((ad.r + ad.g + ad.b) * (1.0 / 3.0)) * 4096.0));
+        uint ignored = 0u;
+        deltaBuf.InterlockedAdd(0u, q, ignored);
+        deltaBuf.InterlockedAdd(4u, 1u, ignored);
+    }
+
+    // direct: all of NR's change; mix: times mix_amount (to 5); ratio: as mix up to 1.
+    float k = blend_mode == 0u ? 1.0 : clamp(mix_amount, 0.0, blend_mode == 1u ? 5.0 : 1.0);
+    // Above paper white the change fades out: highlights stay the title's.
+    float fade = 1.0 - smoothstep(fade_lo, fade_hi, max(rel.r, max(rel.g, rel.b)));
+    float3 d709 = (rel_from_sdr(nr_rgb) - rel_from_sdr(in_q)) * (k * fade);
+    // Added to the unclamped original: colours outside BT.709 are kept.
+    float3 d2020 = bt709_to_2020(d709) * paper_white;
+    float3 composed = all(d2020 == 0.0) ? orig_pq : nits_to_pq(max(pq_to_nits(orig_pq) + d2020, 0.0));
+
+    bool left_side = (split_x > 0.5) && (float(p.x) < split_x);
+    bool on_divider = (split_x > 0.5) && (abs(float(p.x) - split_x) < 1.25);
+
+    float3 bare_final = left_side ? orig_pq : composed;
+    if (on_divider) {
+        // The SDR divider's colour at paper white, not at 10000 nits.
+        bare_final = nits_to_pq(max(bt709_to_2020(float3(1.0, 0.25, 0.85)), 0.0) * paper_white);
+    }
+    dst0[p] = float4(bare_final, orig.a);
+
+    if ((flags & 2u) != 0u) {
+        float4 shown = srcHud.Load(int3(p, 0));
+        float3 d = abs(shown.rgb - orig.rgb);
+        float w = saturate(max(d.r, max(d.g, d.b)) * hud_delta_gain);
+        float4 with_hud = float4(bare_final, shown.a);
+        if (w > 0.0 && !on_divider) {
+            with_hud = lerp(with_hud, shown, w);
+        }
+        dst1[p] = with_hud;
+    }
+}
 #endif
 "#;
 
@@ -150,13 +310,21 @@ struct Constants {
     mask_r: f32,
     mask_g: f32,
     mask_b: f32,
-    pad: [f32; 6],
+    paper_white: f32,
+    white_rel: f32,
+    knee: f32,
+    fade_lo: f32,
+    fade_hi: f32,
+    pad: f32,
 }
 const _: () = assert!(size_of::<Constants>() == CONSTANTS as usize * 4);
 
 pub(crate) struct Shared {
     root: ID3D12RootSignature,
-    pipelines: [ID3D12PipelineState; PASSES],
+    /// `PASS_PREP`, `PASS_RESOLVE`.
+    pipelines: [ID3D12PipelineState; 2],
+    /// `PASS_PREP_HDR`, `PASS_RESOLVE_HDR` (`None` if they did not compile).
+    hdr_pipelines: Option<[ID3D12PipelineState; 2]>,
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -234,11 +402,10 @@ impl Shared {
             (root, views)
         };
 
-        let mut built = Vec::with_capacity(PASSES);
-        for pass in 0..PASSES {
+        let make = |pass: usize| -> Result<ID3D12PipelineState, String> {
             let code = compile_pass(pass)?;
             // SAFETY: live root signature and compiled DXBC bytecode.
-            let pso = unsafe {
+            unsafe {
                 device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::transmute_copy(&root),
                     CS: D3D12_SHADER_BYTECODE {
@@ -248,11 +415,17 @@ impl Shared {
                     ..Default::default()
                 })
             }
-            .map_err(|e| format!("dlssnr compute PSO pass {pass} failed ({e})"))?;
-            built.push(pso);
-        }
-        let pipelines: [ID3D12PipelineState; PASSES] =
-            built.try_into().map_err(|_| "dlssnr PSO count mismatch")?;
+            .map_err(|e| format!("dlssnr compute PSO pass {pass} failed ({e})"))
+        };
+        let pipelines = [make(PASS_PREP)?, make(PASS_RESOLVE)?];
+        // The bridge's passes may fail alone: NR then runs as before, without the bridge.
+        let hdr_pipelines = match (make(PASS_PREP_HDR), make(PASS_RESOLVE_HDR)) {
+            (Ok(prep), Ok(resolve)) => Some([prep, resolve]),
+            (Err(why), _) | (_, Err(why)) => {
+                tracing::error!("dlssnr: {why}; HDR bridge unavailable");
+                None
+            }
+        };
         // SAFETY: live heap and device.
         unsafe {
             Ok(Self {
@@ -262,9 +435,15 @@ impl Shared {
                 views,
                 root,
                 pipelines,
+                hdr_pipelines,
                 next: AtomicU32::new(0),
             })
         }
+    }
+
+    /// Whether the HDR bridge's passes compiled.
+    pub(crate) fn bridge_ready(&self) -> bool {
+        self.hdr_pipelines.is_some()
     }
 
     fn alloc_table(&self) -> (usize, u64) {
@@ -364,6 +543,7 @@ impl Shared {
         dst_mask: Option<&ID3D12Resource>,
         mask_rgb: Option<[f32; 3]>,
         delta_buf: Option<&ID3D12Resource>,
+        hdr: Option<&bridge::Params>,
     ) {
         let (cpu, gpu) = self.alloc_table();
         self.write_srv(device, cpu, 0, src_bare, src_format);
@@ -379,16 +559,21 @@ impl Shared {
             self.write_raw_uav(device, cpu, 3, buf, 2);
             flags |= FLAG_MEASURE_DELTA;
         }
-        let constants = Constants {
-            width: size[0],
-            height: size[1],
-            flags,
-            mask_r: rgb[0],
-            mask_g: rgb[1],
-            mask_b: rgb[2],
-            ..Default::default()
-        };
-        self.dispatch(list, PASS_PREP, gpu, &constants, size);
+        let constants = with_bridge(
+            Constants {
+                width: size[0],
+                height: size[1],
+                flags,
+                mask_r: rgb[0],
+                mask_g: rgb[1],
+                mask_b: rgb[2],
+                ..Default::default()
+            },
+            hdr,
+            nr_format,
+        );
+        let pass = if hdr.is_some() { PASS_PREP_HDR } else { PASS_PREP };
+        self.dispatch(list, pass, gpu, &constants, size);
     }
 
     /// Records `PASS 1`: composes `src_nr` against `src_bare` into
@@ -412,6 +597,7 @@ impl Shared {
         mix_amount: f32,
         compare_split: f32,
         hud_delta_gain: f32,
+        hdr: Option<&bridge::Params>,
     ) {
         let (cpu, gpu) = self.alloc_table();
         self.write_srv(device, cpu, 0, src_bare, src_format);
@@ -433,17 +619,22 @@ impl Shared {
         } else {
             0.0
         };
-        let constants = Constants {
-            width: size[0],
-            height: size[1],
-            blend_mode,
-            flags,
-            mix_amount,
-            split_x,
-            hud_delta_gain,
-            ..Default::default()
-        };
-        self.dispatch(list, PASS_RESOLVE, gpu, &constants, size);
+        let constants = with_bridge(
+            Constants {
+                width: size[0],
+                height: size[1],
+                blend_mode,
+                flags,
+                mix_amount,
+                split_x,
+                hud_delta_gain,
+                ..Default::default()
+            },
+            hdr,
+            nr_format,
+        );
+        let pass = if hdr.is_some() { PASS_RESOLVE_HDR } else { PASS_RESOLVE };
+        self.dispatch(list, pass, gpu, &constants, size);
     }
 
     fn dispatch(
@@ -460,7 +651,15 @@ impl Shared {
         unsafe {
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);
             list.SetComputeRootSignature(&self.root);
-            list.SetPipelineState(&self.pipelines[pass]);
+            // Bridge passes are only asked for when `bridge_ready`; else the SDR pass as before.
+            let pso = match (pass, &self.hdr_pipelines) {
+                (PASS_PREP_HDR, Some(h)) => &h[0],
+                (PASS_RESOLVE_HDR, Some(h)) => &h[1],
+                (PASS_PREP_HDR, None) => &self.pipelines[PASS_PREP],
+                (PASS_RESOLVE_HDR, None) => &self.pipelines[PASS_RESOLVE],
+                _ => &self.pipelines[pass],
+            };
+            list.SetPipelineState(pso);
             list.SetComputeRoot32BitConstants(
                 0,
                 CONSTANTS,
@@ -471,6 +670,24 @@ impl Shared {
             list.Dispatch(gx, gy, 1);
         }
     }
+}
+
+/// The bridge's root constants (none without it: the constants stay as before).
+fn with_bridge(mut c: Constants, hdr: Option<&bridge::Params>, nr_format: DXGI_FORMAT) -> Constants {
+    if let Some(b) = hdr {
+        c.paper_white = b.paper_white;
+        c.white_rel = b.white_rel;
+        c.knee = b.knee;
+        c.fade_lo = b.fade_lo;
+        c.fade_hi = b.fade_hi;
+        if nr_format == DXGI_FORMAT_R8G8B8A8_UNORM {
+            c.flags |= FLAG_NR_RGBA8;
+        }
+        if b.max_rgb {
+            c.flags |= FLAG_MAX_RGB;
+        }
+    }
+    c
 }
 
 fn compile_pass(pass: usize) -> Result<Vec<u8>, String> {
@@ -493,5 +710,63 @@ mod tests {
         let resolve = compile_pass(PASS_RESOLVE).expect("PASS 1 (resolve) must compile");
         assert!(!prep.is_empty());
         assert!(!resolve.is_empty());
+        let prep_hdr = compile_pass(PASS_PREP_HDR).expect("PASS 2 (HDR prep) must compile");
+        let resolve_hdr = compile_pass(PASS_RESOLVE_HDR).expect("PASS 3 (HDR resolve) must compile");
+        assert!(!prep_hdr.is_empty());
+        assert!(!resolve_hdr.is_empty());
+    }
+
+    /// The HLSL copy of the bridge uses the constants the Rust copy is tested with
+    /// (read back from `SOURCE` as f32, so the printed digits do not matter).
+    #[test]
+    fn hlsl_has_the_same_constants() {
+        let scalar = |name: &str| -> f32 {
+            let at = SOURCE.find(&format!("static const float {name} = ")).unwrap_or_else(|| panic!("no {name}"));
+            let rest = &SOURCE[at..];
+            let value = &rest[rest.find('=').unwrap() + 1..rest.find(';').unwrap()];
+            value.trim().parse().unwrap()
+        };
+        assert_eq!(scalar("PQ_M1"), bridge::PQ_M1);
+        assert_eq!(scalar("PQ_M2"), bridge::PQ_M2);
+        assert_eq!(scalar("PQ_C1"), bridge::PQ_C1);
+        assert_eq!(scalar("PQ_C2"), bridge::PQ_C2);
+        assert_eq!(scalar("PQ_C3"), bridge::PQ_C3);
+        assert_eq!(scalar("SDR_GAMMA"), bridge::SDR_GAMMA);
+        // Every `float3(a, b, c)` of three numbers in the source.
+        let rows: Vec<[f32; 3]> = SOURCE
+            .split("float3(")
+            .skip(1)
+            .filter_map(|tail| {
+                let parts: Vec<f32> = tail[..tail.find(')')?].split(',').map(|v| v.trim().parse().ok()).collect::<Option<_>>()?;
+                <[f32; 3]>::try_from(parts).ok()
+            })
+            .collect();
+        for (name, m) in [("BT2020_TO_709", &bridge::BT2020_TO_709), ("BT709_TO_2020", &bridge::BT709_TO_2020)] {
+            for r in m {
+                assert!(rows.contains(r), "SOURCE lacks the {name} row {r:?}");
+            }
+        }
+    }
+
+    /// Bridge off: passes 0 and 1 with the constants as before (the new fields zero, no new flag).
+    #[test]
+    fn hdr_bridge_off_leaves_the_constants_as_before() {
+        let base = Constants { width: 8, height: 8, flags: FLAG_MEASURE_DELTA, mix_amount: 1.0, ..Default::default() };
+        let off = with_bridge(base, None, DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(off.flags, FLAG_MEASURE_DELTA);
+        assert_eq!(
+            [off.paper_white, off.white_rel, off.knee, off.fade_lo, off.fade_hi, off.pad],
+            [0.0; 6]
+        );
+        let p = bridge::Params::new(203.0, 1000.0);
+        let on = with_bridge(base, Some(&p), DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(on.flags, FLAG_MEASURE_DELTA | FLAG_NR_RGBA8);
+        assert_eq!(on.paper_white, 203.0);
+        let fp16 = with_bridge(base, Some(&p), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        assert_eq!(fp16.flags, FLAG_MEASURE_DELTA);
+        let max_rgb = with_bridge(base, Some(&bridge::Params { max_rgb: true, ..p }), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        assert_eq!(max_rgb.flags, FLAG_MEASURE_DELTA | FLAG_MAX_RGB);
+        // The HLSL tests the same bit.
+        assert!(SOURCE.contains(&format!("(flags & {FLAG_MAX_RGB}u)")));
     }
 }
