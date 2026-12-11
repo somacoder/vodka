@@ -7,8 +7,10 @@
 //! 2. `dlss5.ini` beside `settings.ini` (polled at most once per second via
 //!    file mtime, zero per-frame disk I/O).
 //! 3. `settings.ini` (`dlss_nr*` keys via `larp_hle::settings`).
-//! 4. Environment variables: only `LARP_DLSS_NR` (on/off) and
-//!    `LARP_DLSS_NR_PATH` (DLL location); all tuning lives in `dlss5.ini` / `F10`.
+//! 4. Environment variables: only `LARP_DLSS_NR` (on/off),
+//!    `LARP_DLSS_NR_PATH` (DLL location) and the HDR bridge's
+//!    `LARP_DLSS_NR_HDR` / `LARP_DLSS_NR_HDR_CURVE`; all other tuning lives in
+//!    `dlss5.ini` / `F10`.
 //! 5. Safe defaults (`enabled = false`, Preset B, Remix-recommended strengths).
 
 use std::path::{Path, PathBuf};
@@ -278,6 +280,13 @@ pub struct Config {
     pub compare_split: f32,
     pub hud_delta_gain: f32,
     pub control_mask_rgb: Option<[f32; 3]>,
+    /// HDR bridge (`LARP_DLSS_NR_HDR`, `hdr_bridge`): with an HDR10 picture, NR works on a tone mapped SDR copy.
+    pub hdr_bridge: bool,
+    /// `LARP_DLSS_NR_HDR_CURVE`, `hdr_bridge_curve`: `channel` (default) or `maxrgb`.
+    pub hdr_bridge_max_rgb: bool,
+    /// `scale`: NR runs at this part of the output's size
+    /// (0.25..1), and only its change is filtered up onto the full picture.
+    pub scale: f32,
 }
 
 impl Default for Config {
@@ -308,6 +317,9 @@ impl Default for Config {
             compare_split: 0.0,
             hud_delta_gain: 64.0,
             control_mask_rgb: None,
+            hdr_bridge: false,
+            hdr_bridge_max_rgb: false,
+            scale: 1.0,
         }
     }
 }
@@ -373,6 +385,8 @@ impl Config {
             || (self.mvec_scale_mul[0] - other.mvec_scale_mul[0]).abs() > 1e-4
             || (self.mvec_scale_mul[1] - other.mvec_scale_mul[1]).abs() > 1e-4
             || self.control_mask_rgb != other.control_mask_rgb
+            || self.hdr_bridge != other.hdr_bridge
+            || self.hdr_bridge_max_rgb != other.hdr_bridge_max_rgb
     }
 
     pub(crate) fn apply_env(&mut self) {
@@ -388,6 +402,12 @@ impl Config {
             .filter(|s| !s.is_empty())
         {
             self.dll_path = Some(PathBuf::from(v));
+        }
+        if let Some(v) = get("LARP_DLSS_NR_HDR").and_then(|s| parse_bool(&s)) {
+            self.hdr_bridge = v;
+        }
+        if let Some(v) = get("LARP_DLSS_NR_HDR_CURVE").and_then(|s| parse_curve(&s)) {
+            self.hdr_bridge_max_rgb = v;
         }
     }
 
@@ -531,6 +551,21 @@ impl Config {
                         self.hud_delta_gain = f.clamp(1.0, 256.0);
                     }
                 }
+                "scale" => {
+                    if let Some(f) = parse_finite(val) {
+                        self.scale = f.clamp(0.25, 1.0);
+                    }
+                }
+                    "hdr_bridge" => {
+                        if let Some(b) = parse_bool(val) {
+                            self.hdr_bridge = b;
+                        }
+                    }
+                    "hdr_bridge_curve" => {
+                        if let Some(b) = parse_curve(val) {
+                            self.hdr_bridge_max_rgb = b;
+                        }
+                    }
                 "control_mask_rgb" => {
                     if matches!(val.to_ascii_lowercase().as_str(), "off" | "none" | "0") {
                         self.control_mask_rgb = None;
@@ -552,6 +587,15 @@ impl Config {
             }
         }
         (force_rebuild, force_reset)
+    }
+}
+
+/// `hdr_bridge_curve`: `maxrgb` -> true, `channel` -> false.
+fn parse_curve(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "maxrgb" | "max_rgb" | "max-rgb" => Some(true),
+        "channel" | "per_channel" => Some(false),
+        _ => None,
     }
 }
 
@@ -643,6 +687,14 @@ pub(crate) const INI_TEMPLATE: &str = "\
 # mvec_scale_y = 1.0         # extra multiplier on engine MVecScaleY
 # hud_delta_gain = 64.0      # single-plane HUD re-composite sensitivity (1..256)
 # compare_split = 0.0        # 0.0..1.0 (left = original, right = DLSS 5; Ctrl+F11 toggles 0.5)
+# scale = 1.0                # 0.25..1.0: NR runs at this part of the output's size and only its change
+#                            # is filtered up onto the full picture (1.0: as before)
+
+# HDR10 (LARP_HDR=1)
+# hdr_bridge = off           # on: NR gets a tone mapped SDR copy of the PQ picture and only its change
+#                            # comes back (linear light, faded out from 1x to 2x paper white); off: as before
+# hdr_bridge_curve = channel # maxrgb: the shoulder keeps the colour ratios (NR's saturation change
+#                            # is not amplified in bright areas); channel: per channel, as before
 
 # One-shot debug triggers (set to 1 and save to trigger once)
 # force_rebuild = 0
@@ -903,6 +955,11 @@ pub(crate) fn changes(before: &Config, after: &Config) -> String {
         format!("{:.2}", before.compare_split),
         format!("{:.2}", after.compare_split),
     );
+    f(
+        "scale",
+        format!("{:.2}", before.scale),
+        format!("{:.2}", after.scale),
+    );
     out.join(", ")
 }
 
@@ -1021,6 +1078,58 @@ mod tests {
         assert_eq!(cfg.mvec_scale_mul, [-1.0, 2.0]);
         assert!((cfg.hud_delta_gain - 48.0).abs() < 1e-6);
         assert_eq!(cfg.control_mask_rgb, Some([1.0, 0.5, 0.25]));
+    }
+
+    #[test]
+    fn hdr_bridge_curve_parses_and_is_per_channel_by_default() {
+        assert!(!Config::default().hdr_bridge_max_rgb);
+        let mut cfg = Config::default();
+        cfg.apply_env_with(|k| (k == "LARP_DLSS_NR_HDR_CURVE").then(|| "MaxRGB".into()));
+        assert!(cfg.hdr_bridge_max_rgb);
+        cfg.apply_env_with(|k| (k == "LARP_DLSS_NR_HDR_CURVE").then(|| "bogus".into()));
+        assert!(cfg.hdr_bridge_max_rgb, "an unreadable value leaves it as it was");
+        cfg.apply_ini_text("[dlss5]\nhdr_bridge_curve = channel\n");
+        assert!(!cfg.hdr_bridge_max_rgb);
+        let on = Config { hdr_bridge_max_rgb: true, ..Config::default() };
+        assert!(on.eval_changed(&Config::default()));
+        assert_eq!(on.build_key(), Config::default().build_key());
+        assert!(INI_TEMPLATE.contains("# hdr_bridge_curve = channel"));
+    }
+
+    #[test]
+    fn hdr_bridge_option_parses_and_is_off_by_default() {
+        assert!(!Config::default().hdr_bridge);
+        let mut cfg = Config::default();
+        cfg.apply_env_with(|k| (k == "LARP_DLSS_NR_HDR").then(|| "1".into()));
+        assert!(cfg.hdr_bridge);
+        cfg.apply_env_with(|k| (k == "LARP_DLSS_NR_HDR").then(|| "off".into()));
+        assert!(!cfg.hdr_bridge);
+        cfg.apply_env_with(|k| (k == "LARP_DLSS_NR_HDR").then(|| "maybe".into()));
+        assert!(!cfg.hdr_bridge, "an unreadable value leaves it as it was");
+        cfg.apply_ini_text("[dlss5]\nhdr_bridge = on\n");
+        assert!(cfg.hdr_bridge);
+        // Switching it pulses an NR reset without a feature rebuild.
+        assert!(cfg.eval_changed(&Config::default()));
+        assert_eq!(cfg.build_key(), Config::default().build_key());
+        // The template documents it, commented out.
+        assert!(INI_TEMPLATE.contains("# hdr_bridge = off"));
+    }
+
+    #[test]
+    fn scale_parses_clamped_and_is_full_size_by_default() {
+        assert!((Config::default().scale - 1.0).abs() < 1e-6);
+        let mut cfg = Config::default();
+        cfg.apply_ini_text("[dlss5]\nscale = 0.67\n");
+        assert!((cfg.scale - 0.67).abs() < 1e-6);
+        cfg.apply_ini_text("[dlss5]\nscale = 2\n");
+        assert!((cfg.scale - 1.0).abs() < 1e-6, "above 1 is the full size");
+        cfg.apply_ini_text("[dlss5]\nscale = 0.1\n");
+        assert!((cfg.scale - 0.25).abs() < 1e-6, "below a quarter is a quarter");
+        cfg.apply_ini_text("[dlss5]\nscale = half\n");
+        assert!((cfg.scale - 0.25).abs() < 1e-6, "an unreadable value leaves it as it was");
+        // A new size is a new feature (`nr_size` keys it), not an NR reset of the old one.
+        assert_eq!(cfg.build_key(), Config::default().build_key());
+        assert!(INI_TEMPLATE.contains("# scale = 1.0"));
     }
 
     #[test]

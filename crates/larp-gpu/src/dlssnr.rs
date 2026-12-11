@@ -6,12 +6,25 @@
 //! or presentation, reusing `crate::dlssfg`'s captured depth and motion
 //! vectors. VODKA currently passes the full frame, including its HUD.
 //!
+//! HDR10 (`LARP_HDR=1`): the title renders its picture itself in PQ /
+//! BT.2020 (`R10G10B10A2_UNORM`), and NR, whose model takes SDR, would read
+//! those codes as SDR (wrong picture). With `LARP_DLSS_NR_HDR=1`
+//! (`hdr_bridge = on` in `dlss5.ini`; off by default) NR works on an SDR
+//! working copy: the PQ picture is tone mapped to SDR for NR and only NR's
+//! change is brought back, in linear light, faded out from 1x to 2x paper
+//! white, and added to the unchanged HDR picture ([`bridge`]). It is not HDR
+//! processing by NR, and it does nothing in SDR or with another format. It
+//! adds no HUD-less capture: NR sees the same frame as without it.
+//!
 //! External seam (4 call sites):
 //! - `apps/larp/src/run.rs` -> [`prepare`]
 //! - `crates/larp-gpu/src/dlssfg.rs` -> [`active`], [`apply`], [`before_resize`]
 //! - `crates/larp-gpu/src/host.rs` -> [`poll`], [`active`]
 //! - `crates/larp-gpu/src/overlay/perf.rs` -> [`perf_line`]
 
+// The Rust copy of the bridge's shader math is only run by the tests.
+#[cfg_attr(not(test), allow(dead_code))]
+mod bridge;
 pub mod config;
 pub(crate) mod runtime;
 mod shaders;
@@ -252,6 +265,11 @@ pub fn ask_compare_split(v: f64) {
     update_live(|c| c.compare_split = (v as f32).clamp(0.0, 1.0));
 }
 
+/// The part of the output's size NR runs at (`scale`, F10 `dlss_nr_scale`).
+pub fn ask_scale(v: f64) {
+    update_live(|c| c.scale = (v as f32).clamp(0.25, 1.0));
+}
+
 /// The configuration NR runs with now (menu, settings.ini, dlss5.ini and
 /// hotkeys applied).
 pub fn current() -> Config {
@@ -311,8 +329,10 @@ pub(crate) fn perf_line() -> Option<String> {
     let delta = timing::delta_pct()
         .map(|d| format!("  d={d:.2}%"))
         .unwrap_or_default();
+    // Reduced size: the part of the output NR runs at.
+    let scale = if cfg.scale < 0.999 { format!(" x{:.2}", cfg.scale) } else { String::new() };
     Some(format!(
-        "{}/{} {}%  {ms}{delta}",
+        "{}/{} {}%{scale}  {ms}{delta}",
         cfg.preset.short_name(),
         cfg.style.short_name(),
         pct
@@ -372,6 +392,11 @@ impl Drop for NrFeature {
 
 struct Surfaces {
     size: [u32; 2],
+    /// NR's size: `size`, or less with `scale` below 1 ([`nr_size`]).
+    nr_size: [u32; 2],
+    /// With `nr_size` below `size`: what NR was given, kept for the resolve
+    /// (at rest in `NON_PIXEL_SHADER_RESOURCE`).
+    nr_keep: Option<ID3D12Resource>,
     nr_format: DXGI_FORMAT,
     out_format: DXGI_FORMAT,
     /// Ping-pong textures for NR input/output (at rest in `NON_PIXEL_SHADER_RESOURCE`).
@@ -445,15 +470,28 @@ fn make_zero_guide(format: DXGI_FORMAT) -> Option<ID3D12Resource> {
     crate::dlssfg::texture(&desc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
 }
 
+/// NR's size for an output `size` at `scale`: the output's below 1, each side
+/// even and at least 64.
+fn nr_size(size: [u32; 2], scale: f32) -> [u32; 2] {
+    if scale >= 0.999 {
+        return size;
+    }
+    let side = |n: u32| (((n as f32 * scale).round() as u32) & !1).clamp(64.min(n), n);
+    [side(size[0]), side(size[1])]
+}
+
 impl Surfaces {
-    fn new(size: [u32; 2], nr_format: DXGI_FORMAT, out_format: DXGI_FORMAT) -> Option<Self> {
+    fn new(size: [u32; 2], nr_size: [u32; 2], nr_format: DXGI_FORMAT, out_format: DXGI_FORMAT) -> Option<Self> {
+        let nr_keep = if nr_size == size { None } else { Some(make_uav_texture(nr_size, nr_format)?) };
         Some(Self {
             size,
+            nr_size,
+            nr_keep,
             nr_format,
             out_format,
-            nr_a: make_uav_texture(size, nr_format)?,
-            nr_b: make_uav_texture(size, nr_format)?,
-            mask: make_uav_texture(size, DXGI_FORMAT_R8G8B8A8_UNORM)?,
+            nr_a: make_uav_texture(nr_size, nr_format)?,
+            nr_b: make_uav_texture(nr_size, nr_format)?,
+            mask: make_uav_texture(nr_size, DXGI_FORMAT_R8G8B8A8_UNORM)?,
             zero_depth: make_zero_guide(DXGI_FORMAT_R32_FLOAT)?,
             zero_mvec: make_zero_guide(DXGI_FORMAT_R16G16_FLOAT)?,
             out_bare: [
@@ -585,7 +623,8 @@ fn set_subrect(map: &Map, prefix: &str, size: [u32; 2]) {
 /// Evaluates DLSS 5 Neural Rendering into `list` on `GRAPHICS`.
 ///
 /// Preconditions:
-/// - `bare_in` is in `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE` (display-encoded SDR, pre-HUD).
+/// - `bare_in` is in `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE` (display-encoded SDR, pre-HUD;
+///   PQ / BT.2020 `R10G10B10A2_UNORM` with HDR10, see the module doc).
 /// - `shown_with_hud`, if provided, is also in `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE`.
 /// - `guides`, if provided, has `depth` and `vectors` in `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE`.
 ///
@@ -667,29 +706,39 @@ pub(crate) fn apply(
     };
     let out_format = crate::host::swap_format(src_format).unwrap_or(DXGI_FORMAT_R8G8B8A8_UNORM);
     let build = applied_build;
+    // Reduced size only where its shader variants compiled (else as before, logged once by `shaders`).
+    let nr_size = if shaders.scaled_ready() { nr_size(size, cfg.scale) } else { size };
 
     let mut retired: Vec<Box<dyn Any + Send>> = Vec::new();
     let surfaces_ok = session
         .surfaces
         .as_ref()
-        .is_some_and(|s| s.size == size && s.nr_format == nr_format && s.out_format == out_format);
+        .is_some_and(|s| s.size == size && s.nr_size == nr_size && s.nr_format == nr_format && s.out_format == out_format);
     if !surfaces_ok {
         if let Some(old) = session.surfaces.take() {
             retired.push(Box::new(old));
         }
-        session.surfaces = Surfaces::new(size, nr_format, out_format).map(Arc::new);
+        session.surfaces = Surfaces::new(size, nr_size, nr_format, out_format).map(Arc::new);
+        if nr_size != size {
+            tracing::info!(
+                output = format_args!("{}x{}", size[0], size[1]),
+                nr = format_args!("{}x{}", nr_size[0], nr_size[1]),
+                scale = cfg.scale,
+                "dlssnr: reduced size: NR runs smaller, its change is filtered up"
+            );
+        }
     }
     let surfaces = session.surfaces.as_ref()?.clone();
 
     let feature_ok = session
         .feature
         .as_ref()
-        .is_some_and(|f| f.size == size && f.build == build && f.rebuild_epoch == rebuild_epoch);
+        .is_some_and(|f| f.size == nr_size && f.build == build && f.rebuild_epoch == rebuild_epoch);
     if !feature_ok {
         if let Some(old) = session.feature.take() {
             retired.push(Box::new(old));
         }
-        match create_nr_feature(&runtime, list, size, &cfg, build, rebuild_epoch) {
+        match create_nr_feature(&runtime, list, nr_size, &cfg, build, rebuild_epoch) {
             Ok(feat) => {
                 session.feature = Some(Arc::new(feat));
                 // Creation commands must execute on the GPU before the first EvaluateFeature(18);
@@ -716,33 +765,47 @@ pub(crate) fn apply(
         force_reset || session.last_eval_epoch != eval_epoch || guides.is_some_and(|g| g.reset);
     session.last_eval_epoch = eval_epoch;
 
+    let bridge_on = bridge::wanted(
+        cfg.hdr_bridge,
+        crate::hdr::hdr_active(),
+        src_format == DXGI_FORMAT_R10G10B10A2_UNORM,
+    ) && shaders.bridge_ready();
+    let hdr_bridge = bridge_on.then(|| {
+        let max_nits = crate::hdr::display_info().map_or(1000.0, |[_, max, _]| max);
+        bridge::Params { max_rgb: cfg.hdr_bridge_max_rgb, ..bridge::Params::new(crate::hdr::paper_white(), max_nits) }
+    });
+    if let Some(b) = &hdr_bridge {
+        // Logged again when the curve is switched live (1 = channel, 2 = maxrgb).
+        static SAID: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        let curve = 1 + b.max_rgb as u8;
+        if SAID.swap(curve, std::sync::atomic::Ordering::Relaxed) != curve {
+            tracing::info!(
+                paper_white = b.paper_white,
+                white_rel = b.white_rel,
+                knee = b.knee,
+                fade = format_args!("{}..{}", b.fade_lo, b.fade_hi),
+                curve = if b.max_rgb { "maxrgb" } else { "channel" },
+                "dlssnr: HDR bridge on (PQ picture tone mapped for NR, its change brought back in linear light)"
+            );
+        }
+    }
+
     let timer_slot = session.timer.as_mut().map(|t| t.begin(list));
     let delta_uav = session.timer.as_ref().map(|t| t.delta_uav().clone());
 
-    // PASS 0: prepare display-encoded SDR input into `surfaces.nr_a` (+ optional control mask).
+    // PASS 0 (PASS 2 with the HDR bridge): prepare display-encoded SDR input into `surfaces.nr_a` (+ optional control mask).
     let write_mask = cfg.control_mask_rgb.is_some();
+    let prep_targets: Vec<&ID3D12Resource> = std::iter::once(&surfaces.nr_a)
+        .chain(write_mask.then_some(&surfaces.mask))
+        .chain(surfaces.nr_keep.as_ref())
+        .collect();
     // SAFETY: open command list; resources start in `NON_PIXEL_SHADER_RESOURCE`.
     unsafe {
-        if write_mask {
-            list.ResourceBarrier(&[
-                transition(
-                    &surfaces.nr_a,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                ),
-                transition(
-                    &surfaces.mask,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                ),
-            ]);
-        } else {
-            list.ResourceBarrier(&[transition(
-                &surfaces.nr_a,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            )]);
-        }
+        let to_uav: Vec<_> = prep_targets
+            .iter()
+            .map(|r| transition(r, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+            .collect();
+        list.ResourceBarrier(&to_uav);
     }
     shaders.record_prep(
         &host.device,
@@ -755,29 +818,16 @@ pub(crate) fn apply(
         write_mask.then_some(&surfaces.mask),
         cfg.control_mask_rgb,
         delta_uav.as_ref(),
+        hdr_bridge.as_ref(),
+        surfaces.nr_keep.as_ref().map(|keep| (nr_size, keep)),
     );
     // SAFETY: transition prepared input back to SRV for NGX evaluate.
     unsafe {
-        if write_mask {
-            list.ResourceBarrier(&[
-                transition(
-                    &surfaces.nr_a,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                ),
-                transition(
-                    &surfaces.mask,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                ),
-            ]);
-        } else {
-            list.ResourceBarrier(&[transition(
-                &surfaces.nr_a,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            )]);
-        }
+        let to_srv: Vec<_> = prep_targets
+            .iter()
+            .map(|r| transition(r, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
+            .collect();
+        list.ResourceBarrier(&to_srv);
     }
 
     // Evaluate 1 or 2 DLSS-NR passes (ping-ponging nr_a -> nr_b [-> nr_a]).
@@ -813,8 +863,8 @@ pub(crate) fn apply(
             };
             map.set_resource(c"DLSSNR.Color", in_tex.as_raw());
             map.set_resource(c"DLSSNR.Output", out_tex.as_raw());
-            set_subrect(&map, "DLSSNR.Color", size);
-            set_subrect(&map, "DLSSNR.Output", size);
+            set_subrect(&map, "DLSSNR.Color", nr_size);
+            set_subrect(&map, "DLSSNR.Output", nr_size);
 
             // Depth input: always provide a valid non-null resource (fallback 64x64 zero depth).
             let (depth_res, depth_size, depth_inv) = match (cfg.depth_mode, guides) {
@@ -868,7 +918,7 @@ pub(crate) fn apply(
             // Optional ControlMask (only set MaskBlendMode when a real mask is bound).
             if write_mask {
                 map.set_resource(c"DLSSNR.ControlMask", surfaces.mask.as_raw());
-                set_subrect(&map, "DLSSNR.ControlMask", size);
+                set_subrect(&map, "DLSSNR.ControlMask", nr_size);
                 map.set_u32(c"DLSSNR.MaskBlendMode", cfg.mask_blend as u32);
             } else {
                 map.set_resource(c"DLSSNR.ControlMask", std::ptr::null_mut());
@@ -876,8 +926,8 @@ pub(crate) fn apply(
 
             // Scalar controls (unsigned ints matching NGX 310.9.16 parameter types).
             map.set_u32(c"DLSSNR.Enabled", 1);
-            map.set_u32(c"DLSSNR.Width", size[0]);
-            map.set_u32(c"DLSSNR.Height", size[1]);
+            map.set_u32(c"DLSSNR.Width", nr_size[0]);
+            map.set_u32(c"DLSSNR.Height", nr_size[1]);
             map.set_u32(c"DLSSNR.Reset", u32::from(reset));
             set_model_tuning(&map, &cfg, pass_idx);
 
@@ -975,6 +1025,8 @@ pub(crate) fn apply(
         cfg.mix_amount,
         cfg.compare_split,
         cfg.hud_delta_gain,
+        hdr_bridge.as_ref(),
+        surfaces.nr_keep.as_ref().map(|kept| (nr_size, kept)),
     );
 
     // SAFETY: transition resolved output(s) back to SRV for caller (`dlssfg` or `host` present).
@@ -1101,5 +1153,24 @@ mod tests {
         ask_enabled(false);
         READY.store(false, Ordering::Relaxed);
         std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod scale_tests {
+    use super::nr_size;
+
+    /// NR's size: the output's at 1, else each side scaled, rounded, even
+    /// and at least 64 (or the output's side where that is smaller).
+    #[test]
+    fn nr_size_is_the_output_at_one_and_even_sides_below_it() {
+        assert_eq!(nr_size([7680, 2160], 1.0), [7680, 2160]);
+        assert_eq!(nr_size([7680, 2160], 0.999), [7680, 2160]);
+        assert_eq!(nr_size([7680, 2160], 0.75), [5760, 1620]);
+        assert_eq!(nr_size([7680, 2160], 0.67), [5146, 1446]);
+        assert_eq!(nr_size([7680, 2160], 0.5), [3840, 1080]);
+        assert_eq!(nr_size([3841, 2161], 0.5), [1920, 1080]);
+        assert_eq!(nr_size([100, 80], 0.25), [64, 64]);
+        assert_eq!(nr_size([40, 30], 0.25), [40, 30]);
     }
 }

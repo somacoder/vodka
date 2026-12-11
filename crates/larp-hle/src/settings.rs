@@ -313,6 +313,7 @@ fn ask_dlss_nr(nr: DlssNr, value: Option<f64>) {
         DlssNr::Depth => dlssnr::ask_depth_mode(code(d.depth_mode as u32)),
         DlssNr::Mvec => dlssnr::ask_mvec_mode(code(d.mvec_mode as u32)),
         DlssNr::Split => dlssnr::ask_compare_split(amount(d.compare_split)),
+        DlssNr::Scale => dlssnr::ask_scale(amount(d.scale)),
     }
 }
 
@@ -1272,6 +1273,7 @@ mod tests {
             DlssNr::Depth => f64::from(d.depth_mode as u32),
             DlssNr::Mvec => f64::from(d.mvec_mode as u32),
             DlssNr::Split => f64::from(d.compare_split),
+            DlssNr::Scale => f64::from(d.scale),
         }
     }
 
