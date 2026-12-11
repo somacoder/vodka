@@ -8,6 +8,7 @@
   - `F10` → Picture has its options (on/off, preset, style, intensity, local tone, local structure, character mask, skin structure, mask blend, passes, resolve blend, mix amount, split compare, and depth and motion-vector guides for testing), live and saved in `settings.ini` as `dlss_nr_*` with the same keys and values as LarpCity's, so a LarpCity `settings.ini` reads the same.
   - `LARP_DLSS_NR=1`, `dlss_nr = on` or `enabled = on` in `dlss5.ini` (beside `settings.ini`, hot-reloaded, for the options the menu does not have) turns it on; `F11` toggles it live, `Ctrl+F11` shows a split-screen comparison, and the `F9` HUD gains a `DLSS 5` row.
   - No HUD-less capture yet: the HUD is part of the picture DLSS 5 sees.
+  - Experimental HDR10 bridge, off by default (`hdr_bridge` in `dlss5.ini`, `LARP_DLSS_NR_HDR=1`; from `larpcity/larp` PR #3190 by giuseppe99barchetta, a draft there): with HDR10 output NR works on an SDR working copy of the PQ picture and only its change, faded out from 1x to 2x paper white, is added back in linear light. Not native HDR processing; inactive in SDR. `hdr_bridge_curve = maxrgb` keeps NR's saturation change from growing above the knee.
   - Polls live configuration while NR is off or stopped after an error, so ini edits can enable it or request a rebuild; F11 can retry a failed runtime initialization. Preserves the original contributors' attribution and conservative upstream defaults.
 
 ## 0.5.5 — Warm Pipeline Manifest, Red Smoke Compiler Fix, Ray Reconstruction Moiré Fix, 16:10, Languages & Launcher Polish

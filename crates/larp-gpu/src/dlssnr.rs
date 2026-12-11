@@ -7,14 +7,14 @@
 //! vectors. VODKA currently passes the full frame, including its HUD.
 //!
 //! HDR10 (`LARP_HDR=1`): the title renders its picture itself in PQ /
-//! BT.2020 (`R10G10B10A2_UNORM`, the 10-bit plane; the interface is the other
-//! plane, laid over later in PQ by `crate::planes`), so NR gets a pre-HUD PQ
-//! picture on both the standalone (`host.rs`) and the frame generation
-//! (`dlssfg.rs`) path. Without the bridge it reads those codes as SDR (wrong
-//! picture). With `LARP_DLSS_NR_HDR=1` (`hdr_bridge = on` in `dlss5.ini`; off
-//! by default) the picture is tone mapped to SDR for NR and only NR's change
-//! is brought back, in linear light, faded out above paper white
-//! ([`bridge`]).
+//! BT.2020 (`R10G10B10A2_UNORM`), and NR, whose model takes SDR, would read
+//! those codes as SDR (wrong picture). With `LARP_DLSS_NR_HDR=1`
+//! (`hdr_bridge = on` in `dlss5.ini`; off by default) NR works on an SDR
+//! working copy: the PQ picture is tone mapped to SDR for NR and only NR's
+//! change is brought back, in linear light, faded out from 1x to 2x paper
+//! white, and added to the unchanged HDR picture ([`bridge`]). It is not HDR
+//! processing by NR, and it does nothing in SDR or with another format. It
+//! adds no HUD-less capture: NR sees the same frame as without it.
 //!
 //! External seam (4 call sites):
 //! - `apps/larp/src/run.rs` -> [`prepare`]

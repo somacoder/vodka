@@ -7,8 +7,10 @@
 //! 2. `dlss5.ini` beside `settings.ini` (polled at most once per second via
 //!    file mtime, zero per-frame disk I/O).
 //! 3. `settings.ini` (`dlss_nr*` keys via `larp_hle::settings`).
-//! 4. Environment variables: only `LARP_DLSS_NR` (on/off) and
-//!    `LARP_DLSS_NR_PATH` (DLL location); all tuning lives in `dlss5.ini` / `F10`.
+//! 4. Environment variables: only `LARP_DLSS_NR` (on/off),
+//!    `LARP_DLSS_NR_PATH` (DLL location) and the HDR bridge's
+//!    `LARP_DLSS_NR_HDR` / `LARP_DLSS_NR_HDR_CURVE`; all other tuning lives in
+//!    `dlss5.ini` / `F10`.
 //! 5. Safe defaults (`enabled = false`, Preset B, Remix-recommended strengths).
 
 use std::path::{Path, PathBuf};
