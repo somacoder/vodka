@@ -13,6 +13,11 @@
 //!   BT.2020) through the HDR bridge (`LARP_DLSS_NR_HDR=1`, see `bridge.rs`,
 //!   whose Rust copy of these functions the tests run). Passes 0 and 1 are
 //!   unchanged: with the bridge off nothing differs.
+//! - Reduced size (`scale` in `dlss5.ini` below 1): the prep
+//!   passes filter the picture down to NR's size and keep a copy of what NR
+//!   was given (`u2`); the resolve passes take NR's change (its output minus
+//!   that copy), filter it up and add it to the full-size picture, which is
+//!   never resampled itself.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -25,7 +30,7 @@ use super::bridge;
 const TABLE: u32 = 8; // t0..t3 (4 SRVs), u0..u3 (4 UAVs)
 const SRVS: u32 = 4;
 const TABLES: u32 = 64;
-const CONSTANTS: u32 = 16;
+const CONSTANTS: u32 = 18;
 
 const PASS_PREP: usize = 0;
 const PASS_RESOLVE: usize = 1;
@@ -39,6 +44,9 @@ const FLAG_MEASURE_DELTA: u32 = 4;
 const FLAG_NR_RGBA8: u32 = 8;
 /// HDR bridge: max-RGB shoulder (`bridge::Params::max_rgb`).
 const FLAG_MAX_RGB: u32 = 16;
+/// Reduced size: NR runs at `other_w` x `other_h` (resolve) or reads a picture
+/// that size (prep); the SCALED variants of the passes run ([`Shared::dispatch`]).
+const FLAG_SCALED: u32 = 32;
 
 const SOURCE: &str = r#"
 Texture2D<float4> srcBare : register(t0);
@@ -67,7 +75,9 @@ cbuffer Params : register(b0) {
     float knee;
     float fade_lo;
     float fade_hi;
-    float pad5;
+    uint other_w;        // reduced size (flag 32): the other grid's size, the full
+    uint other_h;        // picture's in prep and NR's in resolve
+    float pad6;
 };
 
 float3 sanitize_sdr(float3 c) {
@@ -163,6 +173,59 @@ float3 as_nr_surface(float3 c) {
     return float3(f16tof32(f32tof16(c.r)), f16tof32(f32tof16(c.g)), f16tof32(f32tof16(c.b)));
 }
 
+#if SCALED
+// Reduced size (the SCALED variants). What NR is given for one picture
+// texel: as is (PASS 0), or the bridge's SDR copy (PASS 2).
+float3 prep_texel(int2 q) {
+#if PASS == 2
+    return sdr_from_rel(rel709_from_pq(sanitize_sdr(srcBare.Load(int3(q, 0)).rgb)));
+#else
+    return sanitize_sdr(srcBare.Load(int3(q, 0)).rgb);
+#endif
+}
+
+// Bilinear over prep_texel at `pos` in picture pixels (texel centres at i + 0.5).
+float3 prep_bilinear(float2 pos, int2 dim) {
+    float2 f = pos - 0.5;
+    float2 b = floor(f);
+    float2 w = f - b;
+    int2 i0 = clamp(int2(b), int2(0, 0), dim - 1);
+    int2 i1 = clamp(int2(b) + 1, int2(0, 0), dim - 1);
+    float3 c00 = prep_texel(int2(i0.x, i0.y));
+    float3 c10 = prep_texel(int2(i1.x, i0.y));
+    float3 c01 = prep_texel(int2(i0.x, i1.y));
+    float3 c11 = prep_texel(int2(i1.x, i1.y));
+    return lerp(lerp(c00, c10, w.x), lerp(c01, c11, w.x), w.y);
+}
+
+// NR's texel `p` from the full picture: four bilinear taps at the quarter
+// points of its footprint (a box filter, close enough down to a third).
+float3 prep_scaled(int2 p) {
+    float2 r = float2(float(other_w), float(other_h)) / float2(float(width), float(height));
+    float2 o = (float2(p) + 0.5) * r;
+    float2 q = r * 0.25;
+    int2 dim = int2(int(other_w), int(other_h));
+    return 0.25 * (prep_bilinear(o + float2(-q.x, -q.y), dim) + prep_bilinear(o + float2(q.x, -q.y), dim)
+                 + prep_bilinear(o + float2(-q.x, q.y), dim) + prep_bilinear(o + float2(q.x, q.y), dim));
+}
+
+// A texture NR's size, bilinear at the full picture's texel `p` (resolve).
+float3 up_bilinear(Texture2D<float4> t, int2 p) {
+    float2 pos = (float2(p) + 0.5) * float2(float(other_w), float(other_h)) / float2(float(width), float(height));
+    float2 f = pos - 0.5;
+    float2 b = floor(f);
+    float2 w = f - b;
+    int2 dim = int2(int(other_w), int(other_h));
+    int2 i0 = clamp(int2(b), int2(0, 0), dim - 1);
+    int2 i1 = clamp(int2(b) + 1, int2(0, 0), dim - 1);
+    float3 c00 = t.Load(int3(i0.x, i0.y, 0)).rgb;
+    float3 c10 = t.Load(int3(i1.x, i0.y, 0)).rgb;
+    float3 c01 = t.Load(int3(i0.x, i1.y, 0)).rgb;
+    float3 c11 = t.Load(int3(i1.x, i1.y, 0)).rgb;
+    return lerp(lerp(c00, c10, w.x), lerp(c01, c11, w.x), w.y);
+}
+#endif
+
 #if PASS == 0
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -171,8 +234,14 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     if (id.x >= width || id.y >= height) return;
     int2 p = int2(id.xy);
+#if SCALED
+    float3 s = prep_scaled(p);
+    dst0[p] = float4(s, 1.0);
+    dst2[p] = float4(s, 1.0);
+#else
     float4 c = srcBare.Load(int3(p, 0));
     dst0[p] = float4(sanitize_sdr(c.rgb), 1.0);
+#endif
     if ((flags & 1u) != 0u) {
         dst1[p] = float4(mask_r, mask_g, mask_b, 1.0);
     }
@@ -184,7 +253,12 @@ void main(uint3 id : SV_DispatchThreadID) {
     int2 p = int2(id.xy);
     float4 orig = srcBare.Load(int3(p, 0));
     float3 orig_rgb = sanitize_sdr(orig.rgb);
+#if SCALED
+    // NR's change at its size, filtered up, on the full-size picture.
+    float3 nr_rgb = sanitize_sdr(orig_rgb + (sanitize_sdr(up_bilinear(srcNr, p)) - up_bilinear(srcPad, p)));
+#else
     float3 nr_rgb = sanitize_sdr(srcNr.Load(int3(p, 0)).rgb);
+#endif
 
     // Sparse 16x16 grid mean-absolute-difference meter (~0.002ms) proving whether
     // DLSS-NR actually modified pixels vs passthrough.
@@ -238,8 +312,14 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     if (id.x >= width || id.y >= height) return;
     int2 p = int2(id.xy);
+#if SCALED
+    float3 s = prep_scaled(p);
+    dst0[p] = float4(s, 1.0);
+    dst2[p] = float4(s, 1.0);
+#else
     float3 pq = sanitize_sdr(srcBare.Load(int3(p, 0)).rgb);
     dst0[p] = float4(sdr_from_rel(rel709_from_pq(pq)), 1.0);
+#endif
     if ((flags & 1u) != 0u) {
         dst1[p] = float4(mask_r, mask_g, mask_b, 1.0);
     }
@@ -252,9 +332,15 @@ void main(uint3 id : SV_DispatchThreadID) {
     float4 orig = srcBare.Load(int3(p, 0));
     float3 orig_pq = sanitize_sdr(orig.rgb);
     float3 rel = rel709_from_pq(orig_pq);
+#if SCALED
+    // Reduced size: what NR was given is kept (u2 of the prep), both filtered up.
+    float3 in_q = up_bilinear(srcPad, p);
+    float3 nr_rgb = sanitize_sdr(up_bilinear(srcNr, p));
+#else
     // What NR was given, recomputed (not read back: two passes overwrite it).
     float3 in_q = as_nr_surface(sdr_from_rel(rel));
     float3 nr_rgb = sanitize_sdr(srcNr.Load(int3(p, 0)).rgb);
+#endif
 
     if ((flags & 4u) != 0u && ((id.x | id.y) & 15u) == 0u) {
         float3 ad = abs(nr_rgb - in_q);
@@ -315,6 +401,8 @@ struct Constants {
     knee: f32,
     fade_lo: f32,
     fade_hi: f32,
+    other_w: u32,
+    other_h: u32,
     pad: f32,
 }
 const _: () = assert!(size_of::<Constants>() == CONSTANTS as usize * 4);
@@ -325,6 +413,9 @@ pub(crate) struct Shared {
     pipelines: [ID3D12PipelineState; 2],
     /// `PASS_PREP_HDR`, `PASS_RESOLVE_HDR` (`None` if they did not compile).
     hdr_pipelines: Option<[ID3D12PipelineState; 2]>,
+    /// The four passes' SCALED variants, by pass (`None` if any
+    /// did not compile: NR then runs at the output's size).
+    scaled_pipelines: Option<[ID3D12PipelineState; 4]>,
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -402,8 +493,8 @@ impl Shared {
             (root, views)
         };
 
-        let make = |pass: usize| -> Result<ID3D12PipelineState, String> {
-            let code = compile_pass(pass)?;
+        let make_variant = |pass: usize, scaled: bool| -> Result<ID3D12PipelineState, String> {
+            let code = compile_pass(pass, scaled)?;
             // SAFETY: live root signature and compiled DXBC bytecode.
             unsafe {
                 device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -417,6 +508,7 @@ impl Shared {
             }
             .map_err(|e| format!("dlssnr compute PSO pass {pass} failed ({e})"))
         };
+        let make = |pass: usize| make_variant(pass, false);
         let pipelines = [make(PASS_PREP)?, make(PASS_RESOLVE)?];
         // The bridge's passes may fail alone: NR then runs as before, without the bridge.
         let hdr_pipelines = match (make(PASS_PREP_HDR), make(PASS_RESOLVE_HDR)) {
@@ -426,6 +518,16 @@ impl Shared {
                 None
             }
         };
+        let scaled_pipelines = (|| -> Result<[ID3D12PipelineState; 4], String> {
+            Ok([
+                make_variant(PASS_PREP, true)?,
+                make_variant(PASS_RESOLVE, true)?,
+                make_variant(PASS_PREP_HDR, true)?,
+                make_variant(PASS_RESOLVE_HDR, true)?,
+            ])
+        })()
+        .map_err(|why| tracing::error!("dlssnr: {why}; reduced size (scale) unavailable"))
+        .ok();
         // SAFETY: live heap and device.
         unsafe {
             Ok(Self {
@@ -436,6 +538,7 @@ impl Shared {
                 root,
                 pipelines,
                 hdr_pipelines,
+                scaled_pipelines,
                 next: AtomicU32::new(0),
             })
         }
@@ -444,6 +547,11 @@ impl Shared {
     /// Whether the HDR bridge's passes compiled.
     pub(crate) fn bridge_ready(&self) -> bool {
         self.hdr_pipelines.is_some()
+    }
+
+    /// Whether the passes' reduced-size variants compiled (`scale`).
+    pub(crate) fn scaled_ready(&self) -> bool {
+        self.scaled_pipelines.is_some()
     }
 
     fn alloc_table(&self) -> (usize, u64) {
@@ -544,10 +652,16 @@ impl Shared {
         mask_rgb: Option<[f32; 3]>,
         delta_buf: Option<&ID3D12Resource>,
         hdr: Option<&bridge::Params>,
+        scaled: Option<([u32; 2], &ID3D12Resource)>,
     ) {
         let (cpu, gpu) = self.alloc_table();
         self.write_srv(device, cpu, 0, src_bare, src_format);
         self.write_uav(device, cpu, 0, dst_nr_in, nr_format);
+        // Reduced size: the grid is NR's, the picture `size`; `keep` gets what NR is given.
+        let grid = scaled.map_or(size, |(nr_size, keep)| {
+            self.write_uav(device, cpu, 2, keep, nr_format);
+            nr_size
+        });
         let (mut flags, rgb) = match (dst_mask, mask_rgb) {
             (Some(mask), Some(rgb)) => {
                 self.write_uav(device, cpu, 1, mask, DXGI_FORMAT_R8G8B8A8_UNORM);
@@ -559,10 +673,15 @@ impl Shared {
             self.write_raw_uav(device, cpu, 3, buf, 2);
             flags |= FLAG_MEASURE_DELTA;
         }
+        if scaled.is_some() {
+            flags |= FLAG_SCALED;
+        }
         let constants = with_bridge(
             Constants {
-                width: size[0],
-                height: size[1],
+                width: grid[0],
+                height: grid[1],
+                other_w: size[0],
+                other_h: size[1],
                 flags,
                 mask_r: rgb[0],
                 mask_g: rgb[1],
@@ -573,7 +692,7 @@ impl Shared {
             nr_format,
         );
         let pass = if hdr.is_some() { PASS_PREP_HDR } else { PASS_PREP };
-        self.dispatch(list, pass, gpu, &constants, size);
+        self.dispatch(list, pass, gpu, &constants, grid);
     }
 
     /// Records `PASS 1`: composes `src_nr` against `src_bare` into
@@ -598,10 +717,16 @@ impl Shared {
         compare_split: f32,
         hud_delta_gain: f32,
         hdr: Option<&bridge::Params>,
+        scaled: Option<([u32; 2], &ID3D12Resource)>,
     ) {
         let (cpu, gpu) = self.alloc_table();
         self.write_srv(device, cpu, 0, src_bare, src_format);
         self.write_srv(device, cpu, 1, src_nr, nr_format);
+        // Reduced size: `kept` is what NR was given (t3), both read at `nr_size`.
+        let nr_size = scaled.map(|(nr_size, kept)| {
+            self.write_srv(device, cpu, 3, kept, nr_format);
+            nr_size
+        });
         self.write_uav(device, cpu, 0, dst_bare_out, out_format);
         let mut flags = if let Some((src_hud, dst_hud_out)) = hud_pair {
             self.write_srv(device, cpu, 2, src_hud, src_format);
@@ -614,6 +739,10 @@ impl Shared {
             self.write_raw_uav(device, cpu, 3, buf, 2);
             flags |= FLAG_MEASURE_DELTA;
         }
+        if nr_size.is_some() {
+            flags |= FLAG_SCALED;
+        }
+        let other = nr_size.unwrap_or([0, 0]);
         let split_x = if compare_split > 0.005 {
             compare_split.clamp(0.0, 1.0) * (size[0] as f32)
         } else {
@@ -628,6 +757,8 @@ impl Shared {
                 mix_amount,
                 split_x,
                 hud_delta_gain,
+                other_w: other[0],
+                other_h: other[1],
                 ..Default::default()
             },
             hdr,
@@ -652,12 +783,18 @@ impl Shared {
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);
             list.SetComputeRootSignature(&self.root);
             // Bridge passes are only asked for when `bridge_ready`; else the SDR pass as before.
-            let pso = match (pass, &self.hdr_pipelines) {
-                (PASS_PREP_HDR, Some(h)) => &h[0],
-                (PASS_RESOLVE_HDR, Some(h)) => &h[1],
-                (PASS_PREP_HDR, None) => &self.pipelines[PASS_PREP],
-                (PASS_RESOLVE_HDR, None) => &self.pipelines[PASS_RESOLVE],
-                _ => &self.pipelines[pass],
+            // Reduced size: the pass's SCALED variant (only asked for when `scaled_ready`).
+            let scaled = self.scaled_pipelines.as_ref().filter(|_| constants.flags & FLAG_SCALED != 0);
+            let pso = if let Some(variants) = scaled {
+                &variants[pass]
+            } else {
+                match (pass, &self.hdr_pipelines) {
+                    (PASS_PREP_HDR, Some(h)) => &h[0],
+                    (PASS_RESOLVE_HDR, Some(h)) => &h[1],
+                    (PASS_PREP_HDR, None) => &self.pipelines[PASS_PREP],
+                    (PASS_RESOLVE_HDR, None) => &self.pipelines[PASS_RESOLVE],
+                    _ => &self.pipelines[pass],
+                }
             };
             list.SetPipelineState(pso);
             list.SetComputeRoot32BitConstants(
@@ -690,8 +827,8 @@ fn with_bridge(mut c: Constants, hdr: Option<&bridge::Params>, nr_format: DXGI_F
     c
 }
 
-fn compile_pass(pass: usize) -> Result<Vec<u8>, String> {
-    let source = format!("#define PASS {pass}\n{SOURCE}");
+fn compile_pass(pass: usize, scaled: bool) -> Result<Vec<u8>, String> {
+    let source = format!("#define PASS {pass}\n#define SCALED {}\n{SOURCE}", u8::from(scaled));
     crate::host::compile(
         &source,
         windows::core::s!("main"),
@@ -706,14 +843,23 @@ mod tests {
 
     #[test]
     fn dlssnr_prep_and_resolve_shaders_compile_to_cs_5_1() {
-        let prep = compile_pass(PASS_PREP).expect("PASS 0 (prep) must compile");
-        let resolve = compile_pass(PASS_RESOLVE).expect("PASS 1 (resolve) must compile");
+        let prep = compile_pass(PASS_PREP, false).expect("PASS 0 (prep) must compile");
+        let resolve = compile_pass(PASS_RESOLVE, false).expect("PASS 1 (resolve) must compile");
         assert!(!prep.is_empty());
         assert!(!resolve.is_empty());
-        let prep_hdr = compile_pass(PASS_PREP_HDR).expect("PASS 2 (HDR prep) must compile");
-        let resolve_hdr = compile_pass(PASS_RESOLVE_HDR).expect("PASS 3 (HDR resolve) must compile");
+        let prep_hdr = compile_pass(PASS_PREP_HDR, false).expect("PASS 2 (HDR prep) must compile");
+        let resolve_hdr = compile_pass(PASS_RESOLVE_HDR, false).expect("PASS 3 (HDR resolve) must compile");
         assert!(!prep_hdr.is_empty());
         assert!(!resolve_hdr.is_empty());
+    }
+
+    /// The reduced-size variants (`scale`) compile too.
+    #[test]
+    fn dlssnr_scaled_variants_compile_to_cs_5_1() {
+        for pass in [PASS_PREP, PASS_RESOLVE, PASS_PREP_HDR, PASS_RESOLVE_HDR] {
+            let code = compile_pass(pass, true).unwrap_or_else(|e| panic!("SCALED pass {pass} must compile: {e}"));
+            assert!(!code.is_empty());
+        }
     }
 
     /// The HLSL copy of the bridge uses the constants the Rust copy is tested with

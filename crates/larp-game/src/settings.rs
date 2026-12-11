@@ -166,6 +166,9 @@ pub enum DlssNr {
     Mvec,
     /// The part of the width, from the left, shown without it (0 none).
     Split,
+    /// The part of the output's size it runs at, 0.25 to 1: 1 the output's
+    /// own (the full-size path), below it only its change is carried up.
+    Scale,
 }
 
 impl DlssNr {
@@ -186,6 +189,7 @@ impl DlssNr {
             DlssNr::Blend => "mix",
             DlssNr::Mix => "0.6",
             DlssNr::Depth | DlssNr::Mvec => "engine",
+            DlssNr::Scale => "1.0",
         }
     }
 }
@@ -707,6 +711,16 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "dlss_nr_scale",
+        page: Page::Picture,
+        label: "DLSS 5 render scale",
+        about: "DLSS 5 at this part of the output's size, only its change added back: about scale squared of the cost, softer detail. 1.0: full size.",
+        target: Target::DlssNr(DlssNr::Scale),
+        choices: &[c("1.0", 1.0), c("0.75", 0.75), c("0.67", 0.67), c("0.5", 0.5), c("0.33", 0.33)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
@@ -1098,7 +1112,7 @@ mod tests {
     #[test]
     fn the_dlss5_options_are_live_and_fit_the_menu() {
         let nr: Vec<_> = SETTINGS.iter().filter(|s| matches!(s.target, Target::DlssNr(_))).collect();
-        assert_eq!(nr.len(), 15);
+        assert_eq!(nr.len(), 16);
         for s in nr {
             assert_eq!(s.page, Page::Picture, "{}", s.key);
             assert_eq!(s.when, When::Now, "{}", s.key);
