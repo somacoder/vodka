@@ -545,7 +545,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "hdr_black_level",
         page: Page::Picture,
         label: "HDR black level",
-        about: "How dark the shadows get in HDR. Lower gives deeper blacks. The game's default is 50.",
+        about: "Lower values give deeper blacks. This can have less effect with HDR tone mapping on. The game's default is 50.",
         // graphics.hdrBlackLevels: the darkest pixel went to about 0.21,
         // 0.34 and 1.1 nits at 0, 50 and 100, the 0.1th percentile to
         // 0.59, 0.75 and 1.37; the brighter pixels stayed.
@@ -558,10 +558,10 @@ pub const SETTINGS: &[Setting] = &[
         key: "hdr_brightness",
         page: Page::Picture,
         label: "HDR brightness",
-        about: "Overall brightness of the picture in HDR. Highlights stay under the peak brightness. The game's default is 50.",
+        about: "Overall brightness of the picture in HDR. The game's default is 50.",
         // graphics.hdrIntensity: the median went to about 9, 55 and 91
-        // nits at 0, 50 and 100; the brightest pixel stayed under the
-        // peak brightness (about 1020 nits at 100 with a 1000 peak).
+        // nits at 0, 50 and 100; the brightest pixel reached about
+        // 1020 nits at 100 with a 1000 peak and tone mapping off.
         target: field(0x474, Kind::U32),
         choices: HDR_LEVELS,
         when: When::Now,

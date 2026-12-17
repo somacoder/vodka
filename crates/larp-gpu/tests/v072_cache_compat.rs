@@ -220,7 +220,7 @@ fn replacement_inputs() {
             section(build, "fn compile(", "fn stage_replacements(").to_owned(),
             section(build, "fn replacements()", "compile_pending(jobs,").to_owned(),
         ]),
-        "f9448489f8f9f70619cca22a45da0afbfc11a9ae82cdedbbb1bcfa96f6610453",
+        "dc0cd6af22d92fb229fff1e871fa173c4eca35a1b0d0a4329cfb59695031d91e",
     );
 }
 
@@ -423,7 +423,7 @@ b2af581eab02508304eabc62a4c6bec7fe66b8edcdeff373d18f0fc84768ebba  693d1d787d4a22
 d0305be8ead7c4813b31f897ba68a8594c5b0b6cc293130a592129c20d152b22  6d7fe7745ab9c6d8.compute.dxil
 0becc4dda929ecae4474756eab4eb6f1490df9c5512cf67afcd3956db236ac05  6d7fe7745ab9c6d8.compute.views
 d13c5620d3c2fcf21b903e8f0fff7253c2f7dfd8bf0160bf2c9c369579517bc7  6f225b641c5b0708.compute.dxil
-4adf9a7e05f28b43e8708e58a888399634a0bfdff4893bc31f7eb0fa5efec5de  76cf21306691cd0c.pixel.dxil
+a036bdeee4ad48c8b0e161ea2f43ef15bce125a64c3550ee7e26298a5ae57875  76cf21306691cd0c.pixel.dxil
 e7c33295393339c81a522668be1c9ce1edd7ad3906f18148935b4868fe0e31c3  7a5b7c591df68abf.pixel.dxil
 91efa433d6c6d4f8dfdc64f6d43cd6a56503f08f5541b543999d259eb94216af  7c1419b5888b6d38.compute.dxil
 497d707a124779ba109091ed6859b757b9aae2ca26fce252b053022b5216c9ea  7c649c422f6208e4.pixel.dxil

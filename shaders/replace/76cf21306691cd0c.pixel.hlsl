@@ -22,7 +22,7 @@
 // peak (hdr_tonemap.hlsli). This pass then skips the game's highlight shoulder, which would compress
 // the highlights a second time, and keeps the signed AP1 that PsychoV35 fits to BT.2020 instead of
 // clamping it at zero. The calibration (black point, contrast, gain) still applies, as the UI drawn
-// into the source expects it.
+// into the source expects it. For HDR10, roll off only the extra headroom that calibration needs.
 
 #include "view_heap_layout.hlsli"
 #include "hdr_tonemap_params.hlsli"
@@ -90,6 +90,23 @@ float srgb_encode(float x, float g, float off)
         return (xk1 == 0.0f) ? 0.0f : xk1 * k2;
     }
     return mad(guarded_pow(x, rcp(g)), op1, -off);
+}
+
+float3 fit_calibrated_peak(float3 rgb, float gain, float contrast, float blackPt)
+{
+    const float peak = asfloat(hdr_tonemap_load4(16u).x);
+    const float calibratedPeak = mad(contrast, mad(gain, peak, -blackPt), blackPt);
+    const float width = min(peak, calibratedPeak - peak);
+    const float top = max(rgb.r, max(rgb.g, rgb.b));
+    if (width > 0.0f && top > peak - width)
+    {
+        // Join the identity at peak - width to a flat peak at peak + width,
+        // matching both slopes. Scale the channels together to preserve hue.
+        const float remaining = max(0.0f, peak + width - top);
+        const float fitted = peak - remaining * remaining / (4.0f * width);
+        rgb *= fitted / top;
+    }
+    return rgb;
 }
 
 float4 main(PSInput inp) : SV_Target0
@@ -191,7 +208,13 @@ float4 main(PSInput inp) : SV_Target0
         else if (mode.x == 3u)
         {
             // HDR10: SMPTE ST 2084 (PQ), 10000 nits = 1.
-            float3 p = pow(9.999999747e-05f * max(0.0f, rgb), 0.1593017578f);
+            float3 nits = rgb;
+            [branch]
+            if (mapped)
+            {
+                nits = fit_calibrated_peak(rgb, gain, contrast, blackPt);
+            }
+            float3 p = pow(9.999999747e-05f * max(0.0f, nits), 0.1593017578f);
             enc = pow(mad(18.8515625f, p, 0.8359375f) * rcp(mad(18.6875f, p, 1.0f)), 78.84375f);
         }
     }
