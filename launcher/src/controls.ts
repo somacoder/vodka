@@ -475,6 +475,7 @@ export const graphicsTabFields: string[] = [
   'hdr_black_level',
   'hdr_brightness',
   'hdr_paper_white',
+  'hdr_tone_mapping',
   'resolution',
   'ultrawide',
   'allowTearing',
@@ -569,6 +570,7 @@ export const friendlyDescriptions: Record<string, string> = {
   hdr_black_level: 'Lower gives deeper blacks. Raise it if shadows lose detail.',
   hdr_brightness: 'Overall brightness of the picture in HDR.',
   hdr_paper_white: 'Brightness of the HUD, menus and overlays in HDR.',
+  hdr_tone_mapping: 'Experimental PsychoV35 tone mapping for HDR10. Needs Vignette and Dark screen edges on.',
   resolution: '',
   frame_rate: '',
   upscaler: '',
@@ -629,6 +631,7 @@ export interface SegmentedOption {
 // Keep their distinct write values. Other off/on definitions also expose Auto.
 export const titleSwitchOff: Partial<Record<string, string>> = {
   hdr: 'default',
+  hdr_tone_mapping: 'default',
   first_person: 'off',
   ray_reconstruction: 'off',
   neural_rendering: 'off',

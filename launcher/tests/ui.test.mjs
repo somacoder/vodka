@@ -33,6 +33,7 @@ test('Play, shader preparation and driver profile require only their own validat
 
 test('binary switches preserve the exact Off writes and never absorb an Auto position', () => {
   assert.equal(titleSwitchOff.hdr, 'default')
+  assert.equal(titleSwitchOff.hdr_tone_mapping, 'default')
   assert.equal(titleSwitchOff.ray_reconstruction, 'off')
   assert.equal(titleSwitchOff.motion_blur, undefined)
   assert.equal(isBinarySwitchDef({ choices: ['off', 'on'] }), true)
@@ -127,8 +128,10 @@ test('first-person FOV includes default and every angle in both slider direction
 test('HDR sliders follow HDR10 and step through the runtime choices with their unit', () => {
   const at = graphicsTabFields.indexOf('hdr') + 1
   assert.deepEqual(graphicsTabFields.slice(at, at + hdrSliderFields.length), hdrSliderFields)
+  assert.equal(graphicsTabFields[at + hdrSliderFields.length], 'hdr_tone_mapping')
   const settings = readFileSync(new URL('../../crates/larp-game/src/settings.rs', import.meta.url), 'utf8')
   for (const key of hdrSliderFields) assert.ok(settings.includes(`key: "${key}",`), key)
+  assert.ok(settings.includes('key: "hdr_tone_mapping",'))
   const choices = ['400', '1000', '4000']
   const nits = choice => choice + ' nits'
   assert.equal(fovSlider(choices, 'default', 'Default', nits).text, 'Default')

@@ -1,0 +1,6 @@
+shaders/replace/*.views text eol=lf
+shaders/replace/*.interface text eol=lf
+shaders/replace/*.cbvs text eol=lf
+shaders/replace/*.srvs text eol=lf
+shaders/replace/*.tsrvs text eol=lf
+shaders/replace/*.tuavs text eol=lf

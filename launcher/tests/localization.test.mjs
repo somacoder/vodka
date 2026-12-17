@@ -49,6 +49,17 @@ test('Windows display language, regional aliases and manual overrides', async ()
   assert.equal(t('toString'), 'toString')
 })
 
+test('HDR tone mapping labels and guidance are translated in every launcher locale', async () => {
+  const about = "Experimental, HDR10 only: PsychoV35 from sov87's hdr-larp maps the picture to the HDR peak brightness. Needs Vignette and Dark screen edges on."
+  for (const code of languages) {
+    await setLanguage(code, null)
+    assert.notEqual(t('HDR tone mapping'), 'HDR tone mapping', code)
+    assert.notEqual(t(about), about, code)
+    assert.notEqual(t(friendlyDescriptions.hdr_tone_mapping), friendlyDescriptions.hdr_tone_mapping, code)
+  }
+  await setLanguage('en', null)
+})
+
 test('Game Default labels only the upscaler and preserves the saved off value', () => {
   const button = key => segmentedTitleControls[key].find(option => option.value === 'off')
   assert.equal(button('upscaler').label, 'Game Default (TAAU)')

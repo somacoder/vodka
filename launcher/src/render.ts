@@ -290,7 +290,7 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to use MFG-Unlocker.') }
     if (gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: t('Only used with DLSS Frame Generation.') }
   }
-  if (hdrSliderFields.includes(key) && settingValue('hdr') !== 'on') {
+  if ((hdrSliderFields.includes(key) || key === 'hdr_tone_mapping') && settingValue('hdr') !== 'on') {
     return { disabled: true, offHint: t('Turn on HDR10 above to adjust this.') }
   }
   return { disabled: false }

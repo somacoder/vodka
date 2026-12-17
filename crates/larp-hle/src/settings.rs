@@ -278,7 +278,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::RayReconstruction | Target::ScreenEffect(_) | Target::Hdr => {
+        Target::RayReconstruction | Target::ScreenEffect(_) | Target::Hdr | Target::HdrToneMapping => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
                 "1" | "on" | "true" | "yes" => Some(1.0),
@@ -366,6 +366,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::DisplayMode => larp_gpu::ask_display_mode(value.is_none_or(|v| v >= 0.5)),
         Target::Hdr => larp_gpu::hdr::ask_hdr(value.is_some_and(|v| v >= 0.5)),
         Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
+        Target::HdrToneMapping => larp_gpu::hdrtonemap::ask(value.is_some_and(|v| v >= 0.5)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::RainFix => RAIN_FIX.store(value.map_or(0, |v| if v == 0.0 { 1 } else { 2 }), Ordering::Relaxed),
@@ -409,6 +410,7 @@ fn ours_status(def: &Setting) -> String {
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::DisplayMode => larp_gpu::display_mode_status(),
         Target::Hdr | Target::HdrPaperWhite => larp_gpu::hdr::status(),
+        Target::HdrToneMapping => larp_gpu::hdrtonemap::status(),
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
         Target::PerfAlerts => larp_gpu::overlay::advisor::status(),
@@ -536,7 +538,16 @@ pub fn load(path: PathBuf) {
             note_frame_cap(o.written());
         }
     }
+    note_hdr_peak(&opts);
     install(path, file, opts);
+}
+
+/// The HDR peak brightness the player chose, for the built-in tone mapper
+/// (`larp_gpu::hdrtonemap::ask_peak`); `None` leaves it the display's.
+fn note_hdr_peak(opts: &[Opt]) {
+    if let Some(o) = opts.iter().find(|o| o.def.key == "hdr_peak_brightness") {
+        larp_gpu::hdrtonemap::ask_peak(o.written().map(|v| v as f32));
+    }
 }
 
 /// The last valid file choice wins, with environment overrides taking
@@ -837,6 +848,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::DisplayMode
             | Target::Hdr
             | Target::HdrPaperWhite
+            | Target::HdrToneMapping
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
@@ -883,6 +895,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::DisplayMode
             | Target::Hdr
             | Target::HdrPaperWhite
+            | Target::HdrToneMapping
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
@@ -1305,6 +1318,9 @@ pub unsafe fn asking(manager: usize) {
             }
         }
     }
+    // Default and an explicit 1000 can give the title the same number.
+    // It skips applying in that case, but the mapper must switch peak sources.
+    note_hdr_peak(&s.opts);
     if recalc_draw_scale {
         let scale = draw_scale_value(&s.opts);
         // SAFETY: our copy, BLOCK_SIZE bytes.
@@ -1876,6 +1892,23 @@ mod tests {
             ours(def.target, pick.map(|i| def.choices[i].value));
             assert_eq!(larp_gpu::hdr::paper_white(), nits, "{text}");
         }
+    }
+
+    #[test]
+    fn hdr_tone_mapping_is_a_live_switch_with_its_own_status() {
+        let def = SETTINGS.iter().find(|d| d.target == Target::HdrToneMapping).unwrap();
+        assert_eq!(def.key, "hdr_tone_mapping");
+        assert!(file::default_text().contains("hdr_tone_mapping = default\n"));
+        let on = parse(def, "on").unwrap();
+        assert_eq!(on.map(|i| def.choices[i].value), Some(1.0));
+        let off = parse(def, "off").unwrap();
+        assert_eq!(off.map(|i| def.choices[i].value), Some(0.0));
+        assert_eq!(parse(def, "sometimes"), None);
+        ours(def.target, on.map(|i| def.choices[i].value));
+        // The tests present no HDR10 swap chain.
+        assert_eq!(ours_status(def), "No effect while HDR10 is inactive.");
+        ours(def.target, parse(def, "default").unwrap().map(|i| def.choices[i].value));
+        assert_eq!(ours_status(def), "");
     }
 
     #[test]

@@ -846,8 +846,9 @@ impl HostHeap {
         // `STAGED` region holds its own resources in `super::stage::Staged`
         // and never touches `HostHeap::kept`.
         let kept_len = if sampler { count } else { dynamic_base + SINGLES };
-        // The dynamic slots that are never handed out.
-        let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        // The dynamic slots that are never handed out: the heap view's, the
+        // loop report's and the HDR tone mapper's settings'.
+        let fixed = 3;
         let h = HostHeap {
             heap,
             cpu,
@@ -876,8 +877,9 @@ impl HostHeap {
                 .collect(),
             kept: (0..kept_len).map(|_| Mutex::new(None)).collect(),
             // (A view heap's first dynamic slot is the heap view's for good:
-            // `HostHeap::heap_view`; with the loop report its second is
-            // the report's, `crate::loopreport`.)
+            // `HostHeap::heap_view`; its second is the loop report's,
+            // `crate::loopreport`, and its third the HDR tone mapper's,
+            // `crate::hdrtonemap`.)
             next: Mutex::new(DynamicSlots::new(dynamic, fixed)),
             kept_dynamic: (0..(dynamic as usize).div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
@@ -907,6 +909,7 @@ impl HostHeap {
             crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
             #[cfg(feature = "diagnostics")]
             crate::loopreport::show(&h, dynamic_base);
+            crate::hdrtonemap::show(&h, dynamic_base);
         }
         Some(h)
     }

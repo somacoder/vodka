@@ -712,7 +712,11 @@ fn replace(
              its replacement has them; the translation without them is used"
         );
     }
-    select_replacement(without, stripped, || crate::shader_replace::apply(hash, stage, host).is_some())
+    let replaced = select_replacement(without, stripped, || crate::shader_replace::apply(hash, stage, host).is_some());
+    if !matches!(replaced, Ok(true)) {
+        crate::hdrtonemap::not_replaced(hash, stripped);
+    }
+    replaced
 }
 
 fn select_replacement(

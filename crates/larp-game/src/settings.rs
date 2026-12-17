@@ -82,6 +82,9 @@ pub enum Target {
     /// Nits the title's interface planes and the layer's overlays are
     /// shown at on an HDR10 output (`larp_gpu::hdr::ask_paper_white`).
     HdrPaperWhite,
+    /// The built-in HDR tone mapper, PsychoV35 from hdr-larp
+    /// (`larp_gpu::hdrtonemap::ask`): 0 off, 1 on.
+    HdrToneMapping,
     /// Composite draw distance scale (`lod_scale`, `grass_lod`, and inverse
     /// `small_cull_threshold` for `< 100%`) applied dynamically to un-overridden fields.
     DrawScale,
@@ -136,6 +139,7 @@ impl Target {
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
             Target::HdrPaperWhite => Some("150"),
+            Target::HdrToneMapping => Some("off"),
             Target::RainFix => Some("launcher"),
             Target::PerfAlerts => Some("auto"),
             Target::StickCurve(_) => Some("linear"),
@@ -171,6 +175,7 @@ impl Target {
             | Target::DisplayMode
             | Target::Hdr
             | Target::HdrPaperWhite
+            | Target::HdrToneMapping
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PanelScale
@@ -571,6 +576,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: HDR_PAPER_WHITES,
         when: When::Now,
         env: Some("LARP_HDR_PAPER_WHITE"),
+    },
+    Setting {
+        key: "hdr_tone_mapping",
+        page: Page::Picture,
+        label: "HDR tone mapping",
+        about: "Experimental, HDR10 only: PsychoV35 from sov87's hdr-larp maps the picture to the HDR peak brightness. Needs Vignette and Dark screen edges on.",
+        target: Target::HdrToneMapping,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_HDR_TONE_MAPPING"),
     },
     Setting {
         key: "frame_rate",
@@ -1274,8 +1289,23 @@ mod tests {
             assert!(def.label.len() < 32 && lines(def.about, 74) <= 2, "{key}: {}", def.about);
         }
         let hdr = SETTINGS.iter().position(|s| s.key == "hdr").unwrap();
-        let keys: Vec<_> = SETTINGS[hdr + 1..hdr + 5].iter().map(|s| s.key).collect();
-        assert_eq!(keys, ["hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white"]);
+        let keys: Vec<_> = SETTINGS[hdr + 1..hdr + 6].iter().map(|s| s.key).collect();
+        assert_eq!(
+            keys,
+            ["hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white", "hdr_tone_mapping"]
+        );
+    }
+
+    #[test]
+    fn hdr_tone_mapping_is_a_live_switch_that_fits_the_menu() {
+        let def = SETTINGS.iter().find(|s| s.key == "hdr_tone_mapping").unwrap();
+        assert_eq!(def.target, Target::HdrToneMapping);
+        assert_eq!((def.page, def.when, def.env), (Page::Picture, When::Now, Some("LARP_HDR_TONE_MAPPING")));
+        assert_eq!(def.target.layer_default(), Some("off"));
+        assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
+        assert_eq!(def.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("off", 0.0), ("on", 1.0)]);
+        assert!(def.label.len() < 32 && lines(def.about, 74) <= 2, "{}", def.about);
+        assert!(def.about.starts_with("Experimental") && def.about.contains("hdr-larp"));
     }
 
     #[test]

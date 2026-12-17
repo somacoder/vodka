@@ -180,7 +180,7 @@ pub(super) struct Menu {
 fn picture_page(key: &str) -> usize {
     match key {
         "hdr" | "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white"
-        | "gamma" | "first_person" | "first_person_fov" | "depth_of_field" | "vignette"
+        | "hdr_tone_mapping" | "gamma" | "first_person" | "first_person_fov" | "depth_of_field" | "vignette"
         | "aim_vignette" | "dark_edges" | "heat_haze" | "motion_blur" | "motion_blur_limit"
         | "motion_blur_scale" | "scaling_mode" | "taa" | "sync_interval" | "rain_fix"
         | "panel_scale" | "perf_alerts" => HDR_FX_PAGE,
@@ -1225,6 +1225,7 @@ mod tests {
         }
         assert!(fx.starts_with(&[
             "hdr", "hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white",
+            "hdr_tone_mapping",
         ]));
         for key in [
             "gamma", "first_person", "first_person_fov", "depth_of_field", "vignette",

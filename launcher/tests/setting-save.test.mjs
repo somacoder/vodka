@@ -208,6 +208,10 @@ test('HDR controls remain gated and use the runtime choices in the split rendere
     assert.equal(reset.text, `Auto (${expected})`)
     assert.equal(app.formatSliderReadout(key, choices[0]).index, 1)
   }
+  for (const hdr of ['default', 'off', 'on']) {
+    app.values.hdr = hdr
+    assert.equal(app.getFieldDimState('hdr_tone_mapping').disabled, hdr !== 'on', `hdr_tone_mapping: ${hdr}`)
+  }
 })
 
 test('save feedback follows non-default option labels and retains ordinary Auto labels', () => {

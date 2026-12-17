@@ -353,6 +353,16 @@ fn face_rig_supported(amd: bool, wine: bool, wave: u32, null: u32, heap_view: u3
     amd && wine && wave == 64 && null == 999_999 && heap_view == 606_783
 }
 
+// The PQ pass of the built-in HDR tone mapper (#2182, `crate::hdrtonemap`)
+// reads its calibration through the portable heap's heap view and its
+// settings at the slot two past it. On another layout the translation,
+// which it matches with the tone mapper off, is used.
+const PQ_PASS: ReplacementKey = (ReplacementHash(0x76cf_2130_6691_cd0c), "pixel");
+
+fn portable_heap(null: u32, heap_view: u32) -> bool {
+    null == 999_999 && heap_view == 606_783
+}
+
 // #939 (ly05010419, LarpCity #5603): only bypass the Blackwell workaround
 // for the known structured -O3 build (DXC 1.8.2502.11, cs_6_6, -Qstrip_reflect).
 // load() validates the container and recalculates this digest. Older packs,
@@ -463,6 +473,11 @@ impl Replacements {
             larp_shader::emit::view_heap_limit(),
             larp_shader::emit::heap_view_slot(),
         ) {
+            return None;
+        }
+        if key == PQ_PASS
+            && !portable_heap(larp_shader::emit::view_heap_limit(), larp_shader::emit::heap_view_slot())
+        {
             return None;
         }
         if !self.needs_sidecar(key, use_od) {
@@ -1535,6 +1550,12 @@ pub fn has(hash: &str, stage: &str) -> bool {
     file(hash, stage).is_some()
 }
 
+/// Whether the folder was read ([`open`]) and has a usable replacement for
+/// every program in `hashes` of `stage`.
+pub(crate) fn has_all(hashes: &[&str], stage: &str) -> bool {
+    matches!(FOLDER.get(), Some(Ok(_))) && hashes.iter().all(|hash| has(hash, stage))
+}
+
 /// Program `hash` of `stage` does not translate: said if the folder has a
 /// replacement for it, which then is not used.
 pub fn untranslated(hash: &str, stage: &str) {
@@ -1721,6 +1742,14 @@ mod tests {
         ] {
             assert!(!face_rig_supported(amd, wine, wave, null, heap_view));
         }
+    }
+
+    #[test]
+    fn pq_pass_requires_the_portable_heap_layout() {
+        use super::portable_heap;
+        assert!(portable_heap(999_999, 606_783));
+        assert!(!portable_heap(2_097_151, 1_703_935));
+        assert!(!portable_heap(999_999, 606_782));
     }
 
     fn packaged_dir() -> std::path::PathBuf {
