@@ -232,13 +232,6 @@ fn write_to(made: &Made) {
     // so an already-running pass can still see a mixed state, and the composite and output passes
     // can disagree on the flag for the frame a change lands in.
     unsafe {
-        if words
-            .iter()
-            .enumerate()
-            .all(|(i, &word)| data.add(i).read_volatile() == word)
-        {
-            return;
-        }
         data.add(2).write_volatile(0);
         for (i, &w) in words.iter().enumerate().filter(|&(i, _)| i != 2) {
             data.add(i).write_volatile(w);
