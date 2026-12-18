@@ -94,7 +94,7 @@ unsafe impl Send for Made {}
 unsafe impl Sync for Made {}
 
 static MADE: OnceLock<Option<Made>> = OnceLock::new();
-/// Keeps writes whole: the buffer always holds one state.
+/// Serializes CPU writers; the GPU does not take this lock.
 static WRITING: Mutex<()> = Mutex::new(());
 
 fn made() -> Option<&'static Made> {
@@ -224,14 +224,19 @@ fn write_to(made: &Made) {
     let active = off().is_none();
     let words = words(peak().0, BLACK_LEVEL.load(Relaxed), active);
     let data = made.data as *mut u32;
-    // SAFETY: the buffer's mapping of BYTES bytes, kept for the process. The card may read it
-    // meanwhile: the flags go off first and on last, so a pass never maps with half-written
-    // values. The composite and the output pass read the buffer at different times, so the frame
-    // a change lands in can have them disagree on the flag (one frame, once per change).
+    // SAFETY: the buffer's mapping of BYTES bytes, kept for the process. Skip unchanged states;
+    // otherwise clear the flag before writing and publish it last. The GPU does not take WRITING,
+    // so an already-running pass can still see a mixed state, and the composite and output passes
+    // can disagree on the flag for the frame a change lands in.
     unsafe {
-        if !active {
-            data.add(2).write_volatile(0);
+        if words
+            .iter()
+            .enumerate()
+            .all(|(i, &word)| data.add(i).read_volatile() == word)
+        {
+            return;
         }
+        data.add(2).write_volatile(0);
         for (i, &w) in words.iter().enumerate().filter(|&(i, _)| i != 2) {
             data.add(i).write_volatile(w);
         }
