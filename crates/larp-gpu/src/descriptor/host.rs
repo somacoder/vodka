@@ -6032,6 +6032,25 @@ mod tests {
     }
 
     #[test]
+    fn fixed_slot_reservation_clamps_to_dynamic_capacity() {
+        for len in 0..=4 {
+            let mut slots = DynamicSlots::new(len, 3);
+            let reserved = 3.min(len);
+            assert_eq!(slots.free, len - reserved);
+            assert_eq!(slots.peak, reserved);
+            assert_eq!(slots.next, if reserved == len { 0 } else { reserved });
+            assert_eq!(
+                slots.take(1),
+                if reserved < len {
+                    Some(reserved as usize)
+                } else {
+                    None
+                }
+            );
+        }
+    }
+
+    #[test]
     fn dynamic_slots_wrap_single() {
         let mut s = DynamicSlots::new(70, 1);
         for expected in 1..70 {
