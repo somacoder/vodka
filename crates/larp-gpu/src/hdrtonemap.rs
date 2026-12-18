@@ -94,8 +94,8 @@ unsafe impl Send for Made {}
 unsafe impl Sync for Made {}
 
 static MADE: OnceLock<Option<Made>> = OnceLock::new();
-/// Serializes CPU writers; the GPU does not take this lock.
-static WRITING: Mutex<()> = Mutex::new(());
+/// Serializes CPU writers and remembers the last snapshot; the GPU does not take this lock.
+static WRITING: Mutex<Option<[u32; 28]>> = Mutex::new(None);
 
 fn made() -> Option<&'static Made> {
     MADE.get_or_init(|| {
@@ -220,9 +220,12 @@ fn write() {
 }
 
 fn write_to(made: &Made) {
-    let _whole = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut previous = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let active = off().is_none();
     let words = words(peak().0, BLACK_LEVEL.load(Relaxed), active);
+    if previous.as_ref() == Some(&words) {
+        return;
+    }
     let data = made.data as *mut u32;
     // SAFETY: the buffer's mapping of BYTES bytes, kept for the process. Skip unchanged states;
     // otherwise clear the flag before writing and publish it last. The GPU does not take WRITING,
@@ -242,6 +245,7 @@ fn write_to(made: &Made) {
         }
         data.add(2).write_volatile(words[2]);
     }
+    *previous = Some(words);
 }
 
 /// The buffer's dwords for a `peak` in nits and the title's `black` level:
