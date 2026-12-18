@@ -545,10 +545,11 @@ pub const SETTINGS: &[Setting] = &[
         key: "hdr_black_level",
         page: Page::Picture,
         label: "HDR black level",
-        about: "Lower values give deeper blacks. This can have less effect with HDR tone mapping on. The game's default is 50.",
+        about: "Lower values give deeper blacks. The game's default is 50.",
         // graphics.hdrBlackLevels: the darkest pixel went to about 0.21,
         // 0.34 and 1.1 nits at 0, 50 and 100, the 0.1th percentile to
-        // 0.59, 0.75 and 1.37; the brighter pixels stayed.
+        // 0.59, 0.75 and 1.37; the brighter pixels stayed. The title applies
+        // it in its final LUT, so HDR tone mapping adds the same toe itself.
         target: field(0x488, Kind::U32),
         choices: HDR_LEVELS,
         when: When::Now,

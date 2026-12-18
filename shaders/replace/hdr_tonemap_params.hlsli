@@ -16,14 +16,15 @@
 //   48  grade strength, cone response exponent, adaptive anchor, background anchor
 //   64  gamut compression, target gamut (uint), compression, human gamut conditioning (uint)
 //   80  gamut fill (uint), fit mode (uint), fit power, (reserved)
+//   96  black level lift (nits, or a fraction when negative), black level rate (1/nits, base 2), (reserved), (reserved)
 
 #ifndef HDR_TONEMAP_SLOT
 #define HDR_TONEMAP_SLOT (HEAP_VIEW_SLOT + 2u)
 #endif
 
 static const uint HDR_TONEMAP_MAGIC = 0x4D544856u; // "VHTM"
-static const uint HDR_TONEMAP_VERSION = 1u;
-static const uint HDR_TONEMAP_BYTES = 96u;
+static const uint HDR_TONEMAP_VERSION = 2u;
+static const uint HDR_TONEMAP_BYTES = 112u;
 static const uint HDR_TONEMAP_ACTIVE = 1u;
 
 uint4 hdr_tonemap_load4(uint byte_offset)
@@ -63,6 +64,8 @@ struct HdrTonemap
     bool gamut_fill;
     uint fit_mode;
     float fit_power;
+    float black_lift;
+    float black_rate;
 };
 
 HdrTonemap hdr_tonemap_load()
@@ -72,6 +75,7 @@ HdrTonemap hdr_tonemap_load()
     float4 c = asfloat(hdr_tonemap_load4(48u));
     uint4 d = hdr_tonemap_load4(64u);
     uint4 e = hdr_tonemap_load4(80u);
+    float4 f = asfloat(hdr_tonemap_load4(96u));
     HdrTonemap t;
     t.peak_nits = a.x;
     t.paper_white_nits = a.y;
@@ -92,6 +96,8 @@ HdrTonemap hdr_tonemap_load()
     t.gamut_fill = e.x != 0u;
     t.fit_mode = e.y;
     t.fit_power = asfloat(e.z);
+    t.black_lift = f.x;
+    t.black_rate = f.y;
     return t;
 }
 

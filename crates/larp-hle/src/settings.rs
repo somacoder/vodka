@@ -1064,6 +1064,13 @@ pub unsafe fn applying(block: *mut u8) {
             HDR_STEP.store(STEP_DONE, Ordering::Release);
         }
     }
+    if let Some(at) = black_level_at() {
+        // The level the title now applies, the refresh step's included: the
+        // tone mapper adds the toe the title's final LUT would.
+        // SAFETY: the caller's block; a field of the table.
+        let level = unsafe { read(block, at, Kind::U32) as u32 };
+        larp_gpu::hdrtonemap::ask_black_level(level);
+    }
     if first {
         println!(
             "settings       the title's first settings apply: {}",

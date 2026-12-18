@@ -14,6 +14,21 @@
 #include "hdr_tonemap_params.hlsli"
 #include "renodx/tonemap/psychov/test35.hlsli"
 
+// The title's HDR black level, which its final LUT applies and the tone mapper
+// replaces: a toe on each channel x, toe = lift * 2^(-rate * x), relative to
+// the default level 50 (lift 0). A raised level adds the toe in nits; a
+// lowered one scales by 1 + toe, so black stays black and no channel crosses zero.
+float3 hdr_tonemap_black(HdrTonemap t, float3 nits)
+{
+    [branch]
+    if (t.black_lift != 0.0f)
+    {
+        float3 toe = t.black_lift * exp2(-t.black_rate * max(nits, 0.0f));
+        nits = (t.black_lift > 0.0f) ? nits + toe : nits * (1.0f + toe);
+    }
+    return nits;
+}
+
 // Linear scene in the composite's working primaries (BT.709), 1.0 = paper
 // white, to signed AP1 in nits.
 float3 hdr_tonemap_apply(HdrTonemap t, float3 scene_bt709)
@@ -38,7 +53,7 @@ float3 hdr_tonemap_apply(HdrTonemap t, float3 scene_bt709)
             mapped *= y / (y + t.flare * 0.005f);
         }
     }
-    return mul(renodx::color::BT709_TO_AP1_MAT, mapped) * paper_white;
+    return hdr_tonemap_black(t, mul(renodx::color::BT709_TO_AP1_MAT, mapped) * paper_white);
 }
 
 #endif
